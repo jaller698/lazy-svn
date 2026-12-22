@@ -87,7 +87,7 @@ end
 function M.setup(opts)
 	opts = opts or {}
 	vim.api.nvim_create_user_command("LazySVN", M.open, { desc = "Open lazySVN TUI" })
-	_G.LazySvnOpenDiff = M.open_diff
+	vim.api.nvim_create_user_command("LazySvnOpenDiff", M.open_diff, { desc = "Open lazySVN TUI Diff" })
 end
 
 return M
