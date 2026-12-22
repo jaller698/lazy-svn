@@ -270,3 +270,144 @@ fn outside_a_working_copy_the_error_is_shown() {
     let app = App::open(svn, Paths::in_home(dir.path().join("home")));
     assert!(error(&app).contains("not a working copy"));
 }
+
+/// Commit twenty numbered lines, then change the first and the last.
+fn sandbox_with_two_hunks() -> (Sandbox, String) {
+    let sandbox = Sandbox::new();
+    let original: String = (1..=20).map(|n| format!("{n}\n")).collect();
+    sandbox.write("a.txt", &original);
+    sandbox.svn(&["commit", "-m", "numbers"]);
+    let edited = original
+        .replacen("1\n", "first\n", 1)
+        .replace("20\n", "last");
+    sandbox.write("a.txt", &edited);
+    (sandbox, original)
+}
+
+#[test]
+fn reverts_only_the_current_hunk() {
+    let (sandbox, original) = sandbox_with_two_hunks();
+    let mut app = sandbox.open();
+    app.active_window = ActiveWindow::Diff;
+
+    app.scroll_diff_next_hunk();
+    app.scroll_diff_next_hunk();
+    app.revert_current_hunk();
+    assert_eq!(app.active_window, ActiveWindow::ConfirmRevertHunk);
+    app.confirm_revert_hunk();
+    assert_no_error(&app);
+    assert_eq!(
+        sandbox.read("a.txt"),
+        original.replacen("1\n", "first\n", 1)
+    );
+
+    app.revert_current_hunk();
+    app.confirm_revert_hunk();
+    assert_no_error(&app);
+    assert_eq!(sandbox.read("a.txt"), original);
+    assert!(sandbox.status().is_empty());
+    assert!(app.current_diff.is_empty());
+}
+
+#[test]
+fn hunk_revert_refuses_a_file_that_changed_meanwhile() {
+    let (sandbox, _) = sandbox_with_two_hunks();
+    let mut app = sandbox.open();
+
+    // Changed after the diff was shown.
+    sandbox.write("a.txt", "new\n");
+    app.revert_current_hunk();
+    assert!(error(&app).contains("has changed"));
+    assert!(app.hunk_target.is_none());
+
+    // Changed while the popup was open.
+    app.revert_current_hunk();
+    assert!(app.hunk_target.is_some());
+    sandbox.write("a.txt", "newer\n");
+    app.confirm_revert_hunk();
+    assert!(error(&app).contains("does not match"));
+    assert_eq!(sandbox.read("a.txt"), "newer\n");
+}
+
+#[test]
+fn hunk_revert_keeps_other_encodings_and_line_endings() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.path("a.txt"), b"bl\xe5\r\ngr\xf8n\r\n").unwrap();
+    sandbox.svn(&["commit", "-m", "latin-1"]);
+    fs::write(sandbox.path("a.txt"), b"bl\xe5\r\nr\xf8d\r\n").unwrap();
+    let mut app = sandbox.open();
+    app.revert_current_hunk();
+    app.confirm_revert_hunk();
+    assert_no_error(&app);
+    let content = fs::read(sandbox.path("a.txt")).unwrap();
+    assert_eq!(content, b"bl\xe5\r\ngr\xf8n\r\n");
+}
+
+fn branch_names(app: &App) -> Vec<&str> {
+    app.branch_list.iter().map(|b| &*b.name).collect()
+}
+
+fn current_branch(app: &App) -> &str {
+    let mut current = app.branch_list.iter().filter(|b| b.is_current);
+    let branch = current.next().expect("no current branch");
+    assert!(current.next().is_none());
+    &branch.name
+}
+
+fn switch(app: &mut App, name: &str) {
+    let i = app.branch_list.iter().position(|b| b.name == name);
+    app.branch_list_state.select(Some(i.unwrap()));
+    app.switch_to_selected_branch();
+    app.confirm_switch();
+}
+
+#[test]
+fn switches_to_a_branch_and_back_with_local_changes() {
+    let sandbox = Sandbox::new();
+    let trunk = sandbox.url("trunk");
+    for name in ["feat", "50%25%20off@v2"] {
+        let url = sandbox.url(&format!("branches/{name}@"));
+        sandbox.svn(&["copy", "-m", "branch", &trunk, &url]);
+    }
+    sandbox.write("a.txt", "edited\n");
+    let mut app = sandbox.open();
+    assert_eq!(branch_names(&app), ["trunk", "50% off@v2", "feat"]);
+    assert_eq!(current_branch(&app), "trunk");
+
+    for name in ["feat", "50% off@v2", "trunk"] {
+        switch(&mut app, name);
+        assert_no_error(&app);
+        assert_eq!(current_branch(&app), name);
+        assert_eq!(sandbox.read("a.txt"), "edited\n");
+        assert_eq!(branch_names(&app).len(), 3);
+    }
+}
+
+#[test]
+fn switching_from_a_subfolder_switches_the_whole_working_copy() {
+    let sandbox = Sandbox::new();
+    let feat = sandbox.url("branches/feat");
+    sandbox.svn(&["copy", "-m", "branch", &sandbox.url("trunk"), &feat]);
+    let svn = Svn {
+        dir: sandbox.path("dir"),
+    };
+    let mut app = App::open(svn, Paths::in_home(sandbox.root.path().join("home")));
+    switch(&mut app, "feat");
+    assert_no_error(&app);
+    let url = sandbox.svn(&["info", "--show-item", "url"]);
+    assert_eq!(url.trim(), feat);
+}
+
+#[test]
+fn switching_with_a_conflict_says_so() {
+    let sandbox = Sandbox::new();
+    let feat = sandbox.url("branches/feat");
+    sandbox.svn(&["copy", "-m", "branch", &sandbox.url("trunk"), &feat]);
+    sandbox.write("a.txt", "trunk\n");
+    sandbox.svn(&["commit", "-m", "trunk change"]);
+    sandbox.write("a.txt", "local\n");
+    let mut app = sandbox.open();
+    switch(&mut app, "feat");
+    assert!(error(&app).contains("with conflicts"));
+    assert_eq!(current_branch(&app), "feat");
+}

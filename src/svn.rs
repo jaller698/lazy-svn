@@ -72,6 +72,12 @@ impl Svn {
         self.text(&["info"])
     }
 
+    /// `svn info` for the top folder of the working copy.
+    pub fn root_info(&self) -> SvnResult {
+        let root = self.text(&["info", "--show-item", "wc-root"])?;
+        self.on_paths(&["info"], &[root.trim()])
+    }
+
     /// The newest `limit` revisions. Starts at HEAD so that revisions on the
     /// server that are newer than the working copy are included.
     pub fn log(&self, limit: usize) -> SvnResult {
@@ -82,9 +88,15 @@ impl Svn {
         self.on_paths(&["list"], &[url])
     }
 
-    /// The working-copy changes in one file.
+    /// The working-copy changes in one file, always as a unified diff.
     pub fn diff_file(&self, path: &str) -> SvnResult {
-        self.on_paths(&["diff"], &[path])
+        self.diff_file_bytes(path)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Like `diff_file`, without assuming that the file is UTF-8.
+    pub fn diff_file_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.run(&["diff", "--internal-diff", &peg(path)])
     }
 
     /// The changes made in `revision`, optionally limited to one path or URL.
@@ -104,6 +116,12 @@ impl Svn {
     /// Update to `revision`, leaving any conflicts for the user to resolve.
     pub fn update(&self, revision: &str) -> SvnResult {
         self.text(&["update", "--accept", "postpone", "-r", revision])
+    }
+
+    /// Point the working copy at `root` to another URL in the repository,
+    /// keeping local changes and leaving any conflicts for the user to resolve.
+    pub fn switch(&self, url: &str, root: &str) -> SvnResult {
+        self.on_paths(&["switch", "--accept", "postpone"], &[url, root])
     }
 
     pub fn add<S: AsRef<str>>(&self, paths: &[S]) -> SvnResult {
@@ -158,7 +176,7 @@ fn peg(target: &str) -> String {
     }
 }
 
-/// Whether the output of `svn update` reports conflicts.
+/// Whether the output of `svn update` or `svn switch` reports conflicts.
 pub fn has_conflicts(output: &str) -> bool {
     output.contains("Summary of conflicts:")
 }
@@ -239,12 +257,23 @@ pub fn parse_diff_summary(output: &str) -> Vec<SvnRevisionFile> {
         .collect()
 }
 
-/// Parse `svn list`, dropping the trailing slash of directory entries.
-pub fn parse_list(output: &str) -> Vec<String> {
+/// The folders in the output of `svn list`, without their trailing slash.
+pub fn parse_folders(output: &str) -> Vec<String> {
     output
         .lines()
-        .map(|line| line.trim_end_matches('/').to_string())
-        .filter(|line| !line.is_empty())
+        .filter_map(|line| line.strip_suffix('/'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Escape a file name for use in a URL, the way SVN itself does.
+pub fn url_encode(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => char::from(b).to_string(),
+            _ if b"!$&'()*+,-./:=@_~".contains(&b) => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        })
         .collect()
 }
 
@@ -319,7 +348,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_list() {
-        assert_eq!(parse_list("feat/\n\nREADME\n"), ["feat", "README"]);
+    fn test_parse_folders() {
+        assert_eq!(parse_folders("feat/\nREADME\nold/\n"), ["feat", "old"]);
+    }
+
+    #[test]
+    fn test_url_encode() {
+        assert_eq!(url_encode("a-b_1.0@x"), "a-b_1.0@x");
+        assert_eq!(url_encode("50% på vej"), "50%25%20p%C3%A5%20vej");
     }
 }

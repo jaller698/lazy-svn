@@ -6,6 +6,7 @@ mod branches;
 mod commit;
 mod diff;
 mod files;
+mod hunk;
 mod ignore;
 mod nvim;
 mod revisions;
@@ -16,13 +17,14 @@ mod trash;
 use crate::paths::Paths;
 use crate::svn::Svn;
 use crate::types::{
-    ActiveWindow, CommitField, FileTreeNode, SvnFile, SvnRevision, SvnRevisionFile,
+    ActiveWindow, Branch, CommitField, FileTreeNode, SvnFile, SvnRevision, SvnRevisionFile,
 };
 use ratatui::text::Line;
 use ratatui::widgets::ListState;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use hunk::HunkTarget;
 use trash::Trash;
 
 const REVISION_LOAD_BATCH_SIZE: usize = 50;
@@ -50,7 +52,9 @@ pub struct App {
     pub collapsed_dirs: HashSet<String>,
     /// Set of file paths that the user has marked for the next commit.
     pub selected_files: HashSet<String>,
-    pub branch_list: Vec<String>,
+    pub branch_list: Vec<Branch>,
+    /// Why there are no branches to list, if that failed.
+    pub branch_error: Option<String>,
     pub branch_list_state: ListState,
     pub current_diff: Vec<Line<'static>>,
     pub diff_scroll: u16,
@@ -86,6 +90,10 @@ pub struct App {
     pub delete_targets: Vec<String>,
     /// Targets pending y/n confirmation before `svn revert` runs.
     pub revert_targets: Vec<String>,
+    /// The hunk pending y/n confirmation before it is reverted.
+    pub hunk_target: Option<HunkTarget>,
+    /// The branch pending y/n confirmation before `svn switch` runs.
+    pub switch_target: Option<Branch>,
     /// What the last `svn delete` removed; cleared after undo.
     pub last_backup: Option<Trash>,
     /// Patterns loaded from `~/.config/lazysvn/ignore`; files matching any of
@@ -130,6 +138,7 @@ impl App {
             collapsed_dirs: HashSet::new(),
             selected_files: HashSet::new(),
             branch_list: Vec::new(),
+            branch_error: None,
             branch_list_state: ListState::default(),
             current_diff: vec![String::from("Select a file to see diff").into()],
             diff_scroll: 0,
@@ -148,6 +157,8 @@ impl App {
             commit_active_field: CommitField::Message,
             delete_targets: Vec::new(),
             revert_targets: Vec::new(),
+            hunk_target: None,
+            switch_target: None,
             last_backup: None,
             ignore_patterns: Vec::new(),
             ignore_target: None,

@@ -20,6 +20,10 @@ pub enum ActiveWindow {
     ConfirmDelete,
     /// Shown when the user presses 'r' in files; waits for y/n confirmation.
     ConfirmRevert,
+    /// Shown when the user presses 'x' in the diff; waits for y/n confirmation.
+    ConfirmRevertHunk,
+    /// Shown when the user presses Enter on a branch; waits for y/n confirmation.
+    ConfirmSwitch,
     /// Shown when the user presses 'i'; waits for y/n confirmation.
     ConfirmIgnore,
 }
@@ -27,6 +31,14 @@ pub enum ActiveWindow {
 pub struct SvnFile {
     pub status: String,
     pub path: String,
+}
+
+/// A row in the Branches panel: trunk or one of the branches.
+#[derive(Debug, Clone)]
+pub struct Branch {
+    pub name: String,
+    pub url: String,
+    pub is_current: bool,
 }
 
 pub struct SvnRevision {
@@ -110,7 +122,7 @@ pub const KEYBINDINGS: &[Keybinding] = &[
     },
     Keybinding {
         key: "x",
-        description: "Revert current diff hunk in working copy (Diff panel, working copy files only)",
+        description: "Revert the highlighted hunk (Diff panel, modified files only, asks for confirmation)",
     },
     Keybinding {
         key: "j",
@@ -142,7 +154,7 @@ pub const KEYBINDINGS: &[Keybinding] = &[
     },
     Keybinding {
         key: "Enter",
-        description: "Update to selected revision (Revisions panel only)",
+        description: "Fold a folder (Files) / Switch to a branch (Branches) / Update to a revision (Revisions)",
     },
     Keybinding {
         key: "Space",

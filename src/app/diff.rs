@@ -90,7 +90,7 @@ impl App {
     }
 
     /// The line numbers in the diff where a hunk starts.
-    fn hunk_starts(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn hunk_starts(&self) -> impl Iterator<Item = usize> + '_ {
         self.current_diff
             .iter()
             .enumerate()

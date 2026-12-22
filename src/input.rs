@@ -23,6 +23,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
         ActiveWindow::ConfirmDelete => confirm_delete(app, key.code),
         ActiveWindow::ConfirmRevert => confirm_revert(app, key.code),
         ActiveWindow::ConfirmIgnore => confirm_ignore(app, key.code),
+        ActiveWindow::ConfirmRevertHunk => confirm_revert_hunk(app, key.code),
+        ActiveWindow::ConfirmSwitch => confirm_switch(app, key.code),
         ActiveWindow::Help => match key.code {
             KeyCode::Char('?') => app.close_help(),
             KeyCode::Char('q') => return quit(),
@@ -127,6 +129,7 @@ fn branches_panel(app: &mut App, code: KeyCode) {
     match code {
         KeyCode::Char('j') => app.next_branch(),
         KeyCode::Char('k') => app.previous_branch(),
+        KeyCode::Enter => app.switch_to_selected_branch(),
         _ => {}
     }
 }
@@ -168,6 +171,7 @@ fn diff_panel(app: &mut App, code: KeyCode) {
         KeyCode::Char('k') => app.scroll_diff_up(),
         KeyCode::Char('}') => app.scroll_diff_next_hunk(),
         KeyCode::Char('{') => app.scroll_diff_prev_hunk(),
+        KeyCode::Char('x') => app.revert_current_hunk(),
         KeyCode::Char('o') => app.open_current_diff_in_nvim(),
         _ => {}
     }
@@ -213,6 +217,28 @@ fn confirm_ignore(app: &mut App, code: KeyCode) {
             log::debug!("Ignore cancelled");
             app.ignore_target = None;
             app.active_window = ActiveWindow::ChangedFiles;
+        }
+        _ => {}
+    }
+}
+
+fn confirm_revert_hunk(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('y') => app.confirm_revert_hunk(),
+        KeyCode::Char('n') | KeyCode::Esc => {
+            app.hunk_target = None;
+            app.active_window = ActiveWindow::Diff;
+        }
+        _ => {}
+    }
+}
+
+fn confirm_switch(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('y') => app.confirm_switch(),
+        KeyCode::Char('n') | KeyCode::Esc => {
+            app.switch_target = None;
+            app.active_window = ActiveWindow::Branches;
         }
         _ => {}
     }

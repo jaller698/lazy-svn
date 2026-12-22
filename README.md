@@ -63,12 +63,31 @@ vim.keymap.set("n", "<leader>sv", "<cmd>LazySVN<cr>", { desc = "Open lazySVN" })
 
 ## Keybindings inside lazySVN
 
-| Key   | Action                        |
-|-------|-------------------------------|
-| `j`   | Move down in file list        |
-| `k`   | Move up in file list          |
-| `Tab` | Switch between panels         |
-| `o`   | Open current file diff in Neovim diff view (Diff panel) |
-| `r`   | Refresh SVN status            |
-| `l`   | Load 50 more revisions        |
-| `q`   | Quit                          |
+Press `?` in the app for the full list.
+
+| Key | Where | Action |
+|-----|-------|--------|
+| `j` / `k` | everywhere | Move down / up, or scroll the diff |
+| `Tab`, `1`–`4` | everywhere | Switch between panels |
+| `r` | all but Files | Refresh everything |
+| `?` / `q` | everywhere | Help / quit |
+| `Space` | Files | Mark a file, or everything in a folder |
+| `Enter` | Files | Fold or unfold a folder |
+| `a` | Files | Add marked files, or all unversioned files if none are marked |
+| `c` | Files | Commit marked files, or everything if none are marked. `Ctrl+S` sends it |
+| `d` / `u` | Files | Delete / undo the last delete |
+| `r` | Files | Revert the file or folder under the cursor |
+| `i` | Files | Hide the file by adding it to `~/.config/lazysvn/ignore` |
+| `Enter` | Branches | Switch the working copy to the branch |
+| `Enter` | Revisions | Update to the revision |
+| `f` | Revisions | Browse the files changed in the revision |
+| `l` | Revisions | Load 50 more revisions |
+| `{` / `}` | Diff | Previous / next hunk |
+| `x` | Diff | Revert the highlighted hunk |
+| `o` | Diff | Open the diff in Neovim |
+
+The Branches panel expects the usual layout, with `trunk` and `branches` next to each other.
+
+## Development
+
+`cargo test` runs the real `svn` and `svnadmin` against temporary repositories, so Subversion has to be installed.

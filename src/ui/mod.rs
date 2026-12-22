@@ -38,6 +38,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ActiveWindow::ConfirmDelete => popups::confirm_delete(f, app),
         ActiveWindow::ConfirmRevert => popups::confirm_revert(f, app),
         ActiveWindow::ConfirmIgnore => popups::confirm_ignore(f, app),
+        ActiveWindow::ConfirmRevertHunk => popups::confirm_revert_hunk(f, app),
+        ActiveWindow::ConfirmSwitch => popups::confirm_switch(f, app),
         ActiveWindow::Help => popups::help(f),
         _ => {}
     }

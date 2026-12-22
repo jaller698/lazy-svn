@@ -107,13 +107,26 @@ pub fn branches(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Color::Gray
     };
-    let branch_items: Vec<ListItem> = app
-        .branch_list
-        .iter()
-        .map(|name| ListItem::new(format!(" {}", name)))
-        .collect();
+    let branch_items: Vec<ListItem> = match &app.branch_error {
+        Some(error) => vec![ListItem::new(format!(" {error}"))],
+        None => app
+            .branch_list
+            .iter()
+            .map(|branch| {
+                if branch.is_current {
+                    ListItem::new(format!(" {} [working copy]", branch.name))
+                        .style(Style::default().fg(Color::Cyan))
+                } else {
+                    ListItem::new(format!(" {}", branch.name))
+                }
+            })
+            .collect(),
+    };
     let branch_list = List::new(branch_items)
-        .block(panel_block(" 2: Branches (j/k) ", branch_border_color))
+        .block(panel_block(
+            " 2: Branches (j/k | Enter: switch) ",
+            branch_border_color,
+        ))
         .highlight_style(highlight_style())
         .highlight_symbol(">> ");
     f.render_stateful_widget(branch_list, area, &mut app.branch_list_state);
@@ -204,9 +217,16 @@ pub fn diff(f: &mut Frame, app: &mut App, area: Rect) {
 
     // Pass the pre-styled lines from our app state
     // But also ensure the lines are wrapped in a Paragraph with the correct border and scroll offset
-    let diff_paragraph = Paragraph::new(app.current_diff.clone())
+    let mut lines = app.current_diff.clone();
+    // Point out the hunk that `x` would revert.
+    if app.active_window == ActiveWindow::Diff && app.current_diff_file.is_some() {
+        if let Some((_, start)) = app.current_hunk() {
+            lines[start] = lines[start].clone().patch_style(highlight_style());
+        }
+    }
+    let diff_paragraph = Paragraph::new(lines)
         .block(panel_block(
-            " 4: Diff View (j/k: scroll | {/}: hunk | o: open in Neovim) ",
+            " 4: Diff View (j/k: scroll | {/}: hunk | x: revert hunk | o: open in Neovim) ",
             diff_style,
         ))
         .scroll((app.diff_scroll, 0))

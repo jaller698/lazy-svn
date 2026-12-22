@@ -128,6 +128,70 @@ pub fn confirm_ignore(f: &mut Frame, app: &App) {
     f.render_widget(popup, area);
 }
 
+/// The most diff lines the hunk popup shows.
+const MAX_HUNK_LINES: usize = 12;
+
+pub fn confirm_revert_hunk(f: &mut Frame, app: &App) {
+    let Some(target) = &app.hunk_target else {
+        return;
+    };
+    let area = centered_rect(70, 70, f.area());
+    f.render_widget(Clear, area);
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Revert this hunk in {}?", target.path),
+            Style::default().fg(Color::Yellow),
+        )),
+        // Above the hunk, so that long lines can't push it out of view.
+        confirm_hint(),
+        Line::from(""),
+    ];
+    lines.extend(target.lines.iter().take(MAX_HUNK_LINES).cloned());
+    if target.lines.len() > MAX_HUNK_LINES {
+        lines.push(Line::from(Span::styled(
+            format!("… and {} more lines", target.lines.len() - MAX_HUNK_LINES),
+            hint_style(),
+        )));
+    }
+
+    let popup = Paragraph::new(lines)
+        .block(popup_block(" Confirm Revert Hunk ", Color::Yellow))
+        .wrap(Wrap { trim: false });
+    f.render_widget(popup, area);
+}
+
+pub fn confirm_switch(f: &mut Frame, app: &App) {
+    let Some(branch) = &app.switch_target else {
+        return;
+    };
+    let area = centered_rect(55, 40, f.area());
+    f.render_widget(Clear, area);
+
+    let changed = app.file_list.iter().filter(|f| f.status != "?").count();
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Switch the working copy to {}?", branch.name),
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(""),
+        Line::from(format!("  {}", branch.url)),
+        Line::from(""),
+    ];
+    if changed > 0 {
+        lines.push(Line::from(format!(
+            "{changed} uncommitted change(s) will come along and may conflict."
+        )));
+        lines.push(Line::from(""));
+    }
+    lines.push(confirm_hint());
+
+    let popup = Paragraph::new(lines)
+        .block(popup_block(" Confirm Switch ", Color::Yellow))
+        .wrap(Wrap { trim: false });
+    f.render_widget(popup, area);
+}
+
 pub fn commit(f: &mut Frame, app: &App) {
     let area = centered_rect(65, 55, f.area());
     f.render_widget(Clear, area);
