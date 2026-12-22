@@ -1,14 +1,17 @@
-//! The four panels that are always on screen.
+//! The panels, and the lines at the bottom of the screen.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 
-use crate::app::App;
+use crate::app::{App, DiffSource, Search};
+use crate::keys::{Binding, hints, is_general};
 use crate::types::{ActiveWindow, FileTreeNode};
 
 fn panel_block(title: &str, border_color: Color) -> Block<'_> {
@@ -16,6 +19,20 @@ fn panel_block(title: &str, border_color: Color) -> Block<'_> {
         .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
+}
+
+/// The color that shows which panel is in focus.
+fn border_color(app: &App, window: ActiveWindow) -> Color {
+    if app.focused_panel() == window {
+        Color::Yellow
+    } else {
+        Color::Gray
+    }
+}
+
+/// Style of the lines in the diff that match the search.
+fn match_style() -> Style {
+    Style::default().bg(Color::Rgb(90, 75, 0))
 }
 
 /// Style of the row under the cursor in a list panel.
@@ -83,18 +100,15 @@ pub fn files(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let border_color = if app.active_window == ActiveWindow::ChangedFiles
-        || app.active_window == ActiveWindow::Commit
-        || app.active_window == ActiveWindow::ConfirmDelete
-        || app.active_window == ActiveWindow::ConfirmRevert
-        || app.active_window == ActiveWindow::ConfirmIgnore
-    {
-        Color::Yellow
-    } else {
-        Color::Gray
+    let title = match app.selected_files.len() {
+        0 => " 1: Files ".to_string(),
+        marked => format!(" 1: Files ({marked} marked) "),
     };
     let list = List::new(items)
-        .block(panel_block(" 1: Files (j/k | Space: select | Enter: fold | a: add | d: delete | r: revert | u: undo | c: commit | i: ignore) ", border_color))
+        .block(panel_block(
+            &title,
+            border_color(app, ActiveWindow::ChangedFiles),
+        ))
         .highlight_style(highlight_style())
         .highlight_symbol(">> ");
 
@@ -102,11 +116,6 @@ pub fn files(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 pub fn branches(f: &mut Frame, app: &mut App, area: Rect) {
-    let branch_border_color = if app.active_window == ActiveWindow::Branches {
-        Color::Yellow
-    } else {
-        Color::Gray
-    };
     let branch_items: Vec<ListItem> = match &app.branch_error {
         Some(error) => vec![ListItem::new(format!(" {error}"))],
         None => app
@@ -124,8 +133,8 @@ pub fn branches(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let branch_list = List::new(branch_items)
         .block(panel_block(
-            " 2: Branches (j/k | Enter: switch) ",
-            branch_border_color,
+            " 2: Branches ",
+            border_color(app, ActiveWindow::Branches),
         ))
         .highlight_style(highlight_style())
         .highlight_symbol(">> ");
@@ -139,137 +148,264 @@ pub fn revisions(f: &mut Frame, app: &mut App, area: Rect) {
         .as_deref()
         .and_then(|r| r.parse().ok());
 
-    let rev_border_color = if app.active_window == ActiveWindow::Revisions
-        || app.active_window == ActiveWindow::RevisionFiles
-    {
-        Color::Yellow
+    let shows_files = app.shows_revision_files();
+    let window = if shows_files {
+        ActiveWindow::RevisionFiles
     } else {
-        Color::Gray
+        ActiveWindow::Revisions
     };
 
-    let (rev_items, rev_title, use_revision_file_state): (Vec<ListItem>, &str, bool) =
-        if app.active_window == ActiveWindow::RevisionFiles {
-            (
-                app.revision_files
-                    .iter()
-                    .map(|f| ListItem::new(format!("{} {}", f.status, f.path)))
-                    .collect(),
-                " 3: Revision Files (j/k: navigate | Enter: open diff | Esc: back) ",
-                true,
-            )
-        } else {
-            (
-                app.revision_list
-                    .iter()
-                    .map(|rev| {
-                        let rev_num: Option<u64> =
-                            rev.revision.trim_start_matches('r').parse().ok();
+    let (rev_items, rev_title): (Vec<ListItem>, String) = if shows_files {
+        (
+            app.revision_files
+                .iter()
+                .map(|f| ListItem::new(format!("{} {}", f.status, f.path)))
+                .collect(),
+            " 3: Files in the revision (Esc: back) ".to_string(),
+        )
+    } else {
+        (
+            app.revision_list
+                .iter()
+                .map(|rev| {
+                    let rev_num: Option<u64> = rev.revision.trim_start_matches('r').parse().ok();
 
-                        let is_current = rev_num.is_some() && rev_num == wc_rev_num;
-                        let is_remote = match (rev_num, wc_rev_num) {
-                            (Some(r), Some(wc)) => r > wc,
-                            _ => false,
-                        };
+                    let is_current = rev_num.is_some() && rev_num == wc_rev_num;
+                    let is_remote = match (rev_num, wc_rev_num) {
+                        (Some(r), Some(wc)) => r > wc,
+                        _ => false,
+                    };
 
-                        let label = if rev.message.is_empty() {
-                            format!("{} | {} | {}", rev.revision, rev.author, rev.date)
-                        } else {
-                            format!(
-                                "{} | {} | {} | {}",
-                                rev.revision, rev.author, rev.date, rev.message
-                            )
-                        };
+                    let label = if rev.message.is_empty() {
+                        format!("{} | {} | {}", rev.revision, rev.author, rev.date)
+                    } else {
+                        format!(
+                            "{} | {} | {} | {}",
+                            rev.revision, rev.author, rev.date, rev.message
+                        )
+                    };
 
-                        if is_current {
-                            ListItem::new(format!("{} [working copy]", label))
-                                .style(Style::default().fg(Color::Cyan))
-                        } else if is_remote {
-                            ListItem::new(format!("{} [remote]", label))
-                                .style(Style::default().fg(Color::Yellow))
-                        } else {
-                            ListItem::new(label)
-                        }
-                    })
-                    .collect(),
-                " 3: Revisions (j/k: navigate | Enter: update | f: files) ",
-                false,
-            )
-        };
+                    if is_current {
+                        ListItem::new(format!("{} [working copy]", label))
+                            .style(Style::default().fg(Color::Cyan))
+                    } else if is_remote {
+                        ListItem::new(format!("{} [remote]", label))
+                            .style(Style::default().fg(Color::Yellow))
+                    } else {
+                        ListItem::new(label)
+                    }
+                })
+                .collect(),
+            match app.newer_revisions() {
+                0 => " 3: Revisions ".to_string(),
+                newer => format!(" 3: Revisions ({newer} newer) "),
+            },
+        )
+    };
 
     let rev_list = List::new(rev_items)
-        .block(panel_block(rev_title, rev_border_color))
+        .block(panel_block(&rev_title, border_color(app, window)))
         .highlight_style(highlight_style())
         .highlight_symbol(">> ");
 
-    if use_revision_file_state {
+    if shows_files {
         f.render_stateful_widget(rev_list, area, &mut app.revision_file_list_state);
     } else {
         f.render_stateful_widget(rev_list, area, &mut app.revision_list_state);
     }
 }
 
-pub fn diff(f: &mut Frame, app: &mut App, area: Rect) {
-    let diff_style = if app.active_window == ActiveWindow::Diff {
-        Color::Yellow
-    } else {
-        Color::Gray
+pub fn diff(f: &mut Frame, app: &App, area: Rect) {
+    let title = match &app.diff_source {
+        DiffSource::Nothing => " 4: Diff ".to_string(),
+        DiffSource::File(path) => format!(" 4: Diff of {path} "),
+        DiffSource::Revision(revision) => format!(" 4: Diff of r{revision} "),
+        DiffSource::RevisionFile { revision, path, .. } => {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            format!(" 4: Diff of {name} in r{revision} ")
+        }
     };
 
-    // Pass the pre-styled lines from our app state
-    // But also ensure the lines are wrapped in a Paragraph with the correct border and scroll offset
-    let mut lines = app.current_diff.clone();
-    // Point out the hunk that `x` would revert.
-    if app.active_window == ActiveWindow::Diff && app.current_diff_file.is_some() {
-        if let Some((_, start)) = app.current_hunk() {
-            lines[start] = lines[start].clone().patch_style(highlight_style());
+    // Only what fits, so that a huge diff doesn't slow down drawing.
+    let start = app.diff_scroll.min(app.current_diff.len());
+    let end = (start + area.height as usize).min(app.current_diff.len());
+    let mut lines = app.current_diff[start..end].to_vec();
+    if app.focused_panel() == ActiveWindow::Diff {
+        if let Some(search) = app.active_search() {
+            for line in &mut lines {
+                if search.matches(&line.to_string()) {
+                    *line = std::mem::take(line).patch_style(match_style());
+                }
+            }
+        }
+        // Point out the hunk that would be discarded.
+        if app.current_diff_file().is_some() {
+            if let Some((_, hunk)) = app.current_hunk() {
+                if let Some(line) = hunk.checked_sub(start).and_then(|i| lines.get_mut(i)) {
+                    *line = std::mem::take(line).patch_style(highlight_style());
+                }
+            }
         }
     }
     let diff_paragraph = Paragraph::new(lines)
-        .block(panel_block(
-            " 4: Diff View (j/k: scroll | {/}: hunk | x: revert hunk | o: open in Neovim) ",
-            diff_style,
-        ))
-        .scroll((app.diff_scroll, 0))
+        .block(panel_block(&title, border_color(app, ActiveWindow::Diff)))
         .wrap(Wrap { trim: false });
 
     f.render_widget(diff_paragraph, area);
 }
 
-/// The most lines an error may take up at the bottom of the screen.
-const MAX_STATUS_LINES: u16 = 6;
+/// Without the borders, as in lazygit.
+const COMMAND_LOG_LINES: u16 = 8;
+/// The command log is hidden rather than make the diff smaller than this.
+const MIN_DIFF_HEIGHT: u16 = 15;
 
-/// Reserve room for the status bar when there is something to say.
-/// Returns the rest of the screen, then the bar.
+pub fn fits_command_log(area: Rect) -> bool {
+    area.height >= MIN_DIFF_HEIGHT + COMMAND_LOG_LINES + 2
+}
+
+/// Reserve room below the diff for the command log, if it is on and fits.
+/// Returns the diff, then the log.
+pub fn split_off_command_log(app: &App, area: Rect) -> (Rect, Rect) {
+    let height = if app.show_command_log && fits_command_log(area) {
+        COMMAND_LOG_LINES + 2
+    } else {
+        0
+    };
+    let [diff, log] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area);
+    (diff, log)
+}
+
+/// The latest SVN commands that changed something or failed.
+pub fn command_log(f: &mut Frame, app: &App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let mut lines = Vec::new();
+    for command in app.svn.command_log().latest(COMMAND_LOG_LINES as usize) {
+        lines.push(Line::from(command.text));
+        if let Some(error) = command.error {
+            lines.push(Line::styled(
+                format!("  {error}"),
+                Style::default().fg(Color::Red),
+            ));
+        }
+    }
+    let skip = lines.len().saturating_sub(COMMAND_LOG_LINES as usize);
+    let lines = if lines.is_empty() {
+        let hint = "SVN commands that change something or fail show up here. Press @ to hide this.";
+        vec![Line::styled(hint, Style::default().fg(Color::DarkGray))]
+    } else {
+        lines.split_off(skip)
+    };
+    f.render_widget(
+        Paragraph::new(lines).block(panel_block(" Command log ", Color::Gray)),
+        area,
+    );
+}
+
+/// The most lines an error may take up at the bottom of the screen.
+const MAX_NOTICE_LINES: u16 = 6;
+
+/// Reserve room at the bottom for the key hints and, if there is one, the
+/// notice. Returns the rest of the screen, then the bar.
 pub fn split_off_status_bar(app: &App, area: Rect) -> (Rect, Rect) {
-    let height = app.notice.as_ref().map_or(0, |notice| {
+    let notice = app.notice.as_ref().map_or(0, |notice| {
         let width = area.width.max(1) as usize;
         let lines: usize = notice
             .text
             .lines()
             .map(|line| Line::from(line).width().div_ceil(width).max(1))
             .sum();
-        (lines as u16).clamp(1, MAX_STATUS_LINES)
+        (lines as u16).clamp(1, MAX_NOTICE_LINES)
     });
     let [main, bar] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area);
+        Layout::vertical([Constraint::Min(0), Constraint::Length(notice + 1)]).areas(area);
     (main, bar)
 }
 
-/// The outcome of the last action: green if it worked, red if it failed.
+/// The outcome of the last action, above what is going on and the key hints.
 pub fn status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let Some(notice) = &app.notice else {
-        return;
-    };
-    let color = if notice.is_error {
-        Color::Red
-    } else {
-        Color::Green
-    };
+    let [notice_area, line_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     f.render_widget(Clear, area);
-    f.render_widget(
-        Paragraph::new(notice.text.as_str())
-            .style(Style::default().fg(color))
-            .wrap(Wrap { trim: false }),
-        area,
-    );
+    if let Some(notice) = &app.notice {
+        let color = if notice.is_error {
+            Color::Red
+        } else {
+            Color::Green
+        };
+        f.render_widget(
+            Paragraph::new(notice.text.as_str())
+                .style(Style::default().fg(color))
+                .wrap(Wrap { trim: false }),
+            notice_area,
+        );
+    }
+    f.render_widget(bottom_line(app, line_area.width as usize), line_area);
+}
+
+fn bottom_line(app: &App, width: usize) -> Line<'static> {
+    let mut spans = Vec::new();
+    if let Some(label) = app.jobs.busy_label() {
+        let text = format!("{} {label}…  ", spinner());
+        spans.push(Span::styled(text, Style::default().fg(Color::Cyan)));
+    }
+    if let Some(search) = app.active_search() {
+        spans.push(Span::styled(
+            search_status(app, search),
+            Style::default().fg(Color::Yellow),
+        ));
+        return Line::from(spans);
+    }
+
+    // Leave out panel keys that don't fit, but always show the general ones.
+    let used: usize = spans.iter().map(Span::width).sum();
+    let mut room = width.saturating_sub(used);
+    let text = |b: &Binding| format!("{}: {}", b.hint, b.first_key_label());
+    let window = app.focused_panel();
+    let (general, panel): (Vec<_>, Vec<_>) = hints(&window).partition(|b| is_general(b.action));
+    let general: Vec<String> = general.into_iter().map(text).collect();
+    room = room.saturating_sub(general.join(" | ").len());
+    let mut shown = Vec::new();
+    for hint in panel.into_iter().map(text) {
+        let Some(rest) = room.checked_sub(hint.len() + 3) else {
+            break;
+        };
+        room = rest;
+        shown.push(hint);
+    }
+    shown.extend(general);
+    spans.push(Span::styled(
+        shown.join(" | "),
+        Style::default().fg(Color::Blue),
+    ));
+    Line::from(spans)
+}
+
+fn search_status(app: &App, search: &Search) -> String {
+    let matches = app.search_matches();
+    let position = matches.iter().position(|&row| row == app.current_row());
+    let count = match (position, matches.len()) {
+        _ if search.text.is_empty() => "type to search".to_string(),
+        (_, 0) => "no matches".to_string(),
+        (Some(i), n) => format!("match {} of {n}", i + 1),
+        (None, n) => format!("{n} matches"),
+    };
+    if search.is_typing {
+        format!("/{}▏ {count} | Go: Enter | Cancel: Esc", search.text)
+    } else {
+        format!(
+            "/{}  {count} | Next: n | Previous: N | Done: Esc",
+            search.text
+        )
+    }
+}
+
+fn spinner() -> char {
+    const FRAMES: [char; 8] = ['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'];
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis());
+    FRAMES[(millis / 100) as usize % FRAMES.len()]
 }

@@ -8,7 +8,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
 };
 
-use crate::app::App;
+use crate::app::{App, PanelAreas};
 use crate::types::ActiveWindow;
 
 pub fn ui(f: &mut Frame, app: &mut App) {
@@ -31,7 +31,16 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     panels::files(f, app, left_chunks[0]);
     panels::branches(f, app, left_chunks[1]);
     panels::revisions(f, app, left_chunks[2]);
-    panels::diff(f, app, chunks[1]);
+    let (diff, command_log) = panels::split_off_command_log(app, chunks[1]);
+    panels::diff(f, app, diff);
+    panels::command_log(f, app, command_log);
+    app.areas = PanelAreas {
+        files: left_chunks[0],
+        branches: left_chunks[1],
+        revisions: left_chunks[2],
+        diff,
+        fits_command_log: panels::fits_command_log(chunks[1]),
+    };
 
     match app.active_window {
         ActiveWindow::Commit => popups::commit(f, app),
@@ -40,7 +49,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ActiveWindow::ConfirmIgnore => popups::confirm_ignore(f, app),
         ActiveWindow::ConfirmRevertHunk => popups::confirm_revert_hunk(f, app),
         ActiveWindow::ConfirmSwitch => popups::confirm_switch(f, app),
-        ActiveWindow::Help => popups::help(f),
+        ActiveWindow::Help => popups::help(f, app),
         _ => {}
     }
 
@@ -51,43 +60,84 @@ pub fn ui(f: &mut Frame, app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::App;
-    use crate::types::{FileTreeNode, KEYBINDINGS};
+    use crate::keys::help_sections;
+    use crate::types::FileTreeNode;
     use ratatui::{Terminal, backend::TestBackend, style::Color};
 
-    /// Render the UI with the help window open and collect every cell's symbol into
-    /// a single string.  We then verify that every key listed in `KEYBINDINGS` appears
-    /// somewhere in that rendered text.  Adding a new entry to `KEYBINDINGS` is
-    /// sufficient to make the test cover it automatically.
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| ui(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = buffer.content().chunks(width as usize);
+        rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
-    fn test_help_window_shows_all_keybindings() {
-        let backend = TestBackend::new(120, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
+    fn test_help_window_shows_every_key_when_scrolled() {
         let mut app = App::test_new();
         app.open_help();
-
-        terminal.draw(|f| ui(f, &mut app)).unwrap();
-
-        let buffer = terminal.backend().buffer().clone();
-        // Join all cell symbols row-by-row so that multi-character keys like "Tab"
-        // or "Enter" are preserved as contiguous substrings.
-        let content: String = (0..buffer.area().height)
-            .map(|y| {
-                (0..buffer.area().width)
-                    .map(|x| buffer[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        for kb in KEYBINDINGS {
-            assert!(
-                content.contains(kb.key),
-                "Help window is missing keybinding: '{}' (description: '{}')",
-                kb.key,
-                kb.description
-            );
+        let mut seen = String::new();
+        for scroll in 0..80 {
+            app.help_scroll = scroll;
+            seen.push_str(&screen(&mut app, 120, 40));
         }
+        for (_, bindings) in help_sections(&ActiveWindow::ChangedFiles) {
+            for binding in bindings {
+                assert!(
+                    seen.contains(&binding.keys_label()),
+                    "{}",
+                    binding.description
+                );
+                assert!(
+                    seen.contains(binding.description),
+                    "{}",
+                    binding.description
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_bottom_line_shows_the_keys_of_the_panel() {
+        let mut app = App::test_new();
+        let bottom =
+            |app: &mut App, width| screen(app, width, 20).lines().last().unwrap().to_string();
+        assert!(bottom(&mut app, 120).contains("Commit: c"));
+        app.active_window = ActiveWindow::Diff;
+        assert!(bottom(&mut app, 120).contains("Discard hunk: d"));
+        // The way to the full list is always there.
+        assert!(bottom(&mut app, 40).contains("Keys: ?"));
+    }
+
+    #[test]
+    fn test_command_log_leaves_room_for_the_diff() {
+        let mut app = App::test_new();
+        assert!(screen(&mut app, 100, 40).contains("Command log"));
+        assert!(!screen(&mut app, 100, 20).contains("Command log"));
+        app.toggle_command_log();
+        assert!(!screen(&mut app, 100, 40).contains("Command log"));
+    }
+
+    #[test]
+    fn test_clicking_a_row_selects_it() {
+        let mut app = App::test_new();
+        app.branch_list = ["trunk", "one", "two"]
+            .map(|name| crate::types::Branch {
+                name: name.into(),
+                url: String::new(),
+                is_current: false,
+            })
+            .into();
+        let screen = screen(&mut app, 100, 40);
+        let row = screen
+            .lines()
+            .position(|line| line.contains("two"))
+            .unwrap();
+        app.click(ratatui::layout::Position::new(5, row as u16));
+        assert_eq!(app.active_window, ActiveWindow::Branches);
+        assert_eq!(app.branch_list_state.selected(), Some(2));
     }
 
     fn find_fg_for_substring(

@@ -1,6 +1,7 @@
 //! Deleting files with a backup, and undoing the last delete.
 
 use super::App;
+use crate::svn::Svn;
 use crate::types::ActiveWindow;
 use log::{debug, error, info};
 use std::fs;
@@ -27,20 +28,9 @@ impl App {
     pub fn confirm_delete(&mut self) {
         let targets: Vec<String> = std::mem::take(&mut self.delete_targets);
         self.active_window = ActiveWindow::ChangedFiles;
-        if targets.is_empty() {
+        if targets.is_empty() || self.is_busy() {
             return;
         }
-
-        let dir = match back_up(&self.svn.dir, &targets) {
-            Ok(dir) => dir,
-            Err(e) => {
-                error!("Backup before delete failed: {e}");
-                self.show_error(format!(
-                    "Nothing was deleted, because the backup failed: {e}"
-                ));
-                return;
-            }
-        };
 
         let status_of = |path: &str| {
             self.file_list
@@ -63,79 +53,105 @@ impl App {
         added.sort();
 
         info!("Running svn delete for {} item(s)", targets.len());
-        debug!("svn delete targets: {targets:?}, backup in {dir:?}");
-        match self.svn.delete_force(&targets) {
-            Ok(_) => self.show_info(format!(
-                "Deleted {} item(s). Press u to undo",
-                targets.len()
-            )),
-            Err(e) => self.show_error(e),
-        }
-
-        // Keep the backup after a failure too: some targets may be gone.
-        self.last_backup = Some(Trash {
-            dir,
-            targets,
-            versioned,
-            added,
+        self.start_action("Deleting", move |svn| {
+            let dir = match back_up(&svn.dir, &targets) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    error!("Backup before delete failed: {e}");
+                    return Box::new(move |app| {
+                        app.show_error(format!(
+                            "Nothing was deleted, because the backup failed: {e}"
+                        ));
+                    });
+                }
+            };
+            debug!("svn delete targets: {targets:?}, backup in {dir:?}");
+            let result = svn.delete_force(&targets);
+            let trash = Trash {
+                dir,
+                targets,
+                versioned,
+                added,
+            };
+            Box::new(move |app| {
+                match result {
+                    Ok(_) => app.show_info(format!(
+                        "Deleted {} item(s). Press z to undo",
+                        trash.targets.len()
+                    )),
+                    Err(e) => app.show_error(e),
+                }
+                // Keep the backup after a failure too: some targets may be gone.
+                app.last_backup = Some(trash);
+                app.selected_files.clear();
+                app.save_selection();
+                app.refresh_status();
+            })
         });
-        self.selected_files.clear();
-        self.save_selection();
-        self.refresh_status();
     }
 
     /// Undo the last delete, bringing back uncommitted changes too.
     /// Only one level of undo is supported. If it fails, the backup is kept
     /// so that the user can try again.
     pub fn undo_last_delete(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         let Some(trash) = self.last_backup.take() else {
             self.show_info("There is no delete to undo");
             return;
         };
 
         info!("Undoing last delete ({} item(s))", trash.targets.len());
-        match self.restore(&trash) {
-            Ok(()) => {
-                self.show_info(format!("Restored {} item(s)", trash.targets.len()));
+        self.start_action("Restoring", move |svn| {
+            let result = trash.restore(svn);
+            if result.is_ok() {
                 if let Err(e) = fs::remove_dir_all(&trash.dir) {
                     debug!("Could not remove backup {:?}: {e}", trash.dir);
                 }
             }
-            Err(e) => {
-                error!("Undo failed: {e}");
-                self.show_error(format!(
-                    "Undo failed: {e}\nThe backup is in {}",
-                    trash.dir.display()
-                ));
-                self.last_backup = Some(trash);
-            }
-        }
-        self.refresh_status();
+            Box::new(move |app| {
+                match result {
+                    Ok(()) => app.show_info(format!("Restored {} item(s)", trash.targets.len())),
+                    Err(e) => {
+                        error!("Undo failed: {e}");
+                        app.show_error(format!(
+                            "Undo failed: {e}\nThe backup is in {}",
+                            trash.dir.display()
+                        ));
+                        app.last_backup = Some(trash);
+                    }
+                }
+                app.refresh_status();
+            })
+        });
     }
+}
 
-    fn restore(&self, trash: &Trash) -> Result<(), String> {
+impl Trash {
+    fn restore(&self, svn: &Svn) -> Result<(), String> {
         // Never overwrite something that was created after the delete.
-        for target in &trash.targets {
-            let backed_up = exists(&trash.dir.join(target));
-            if backed_up && exists(&self.svn.dir.join(target)) {
+        for target in &self.targets {
+            let backed_up = exists(&self.dir.join(target));
+            if backed_up && exists(&svn.dir.join(target)) {
                 return Err(format!("{target} exists again"));
             }
         }
 
         // Revert first: it brings back the committed version, and the copy
         // then puts the uncommitted changes on top.
-        if !trash.versioned.is_empty() {
-            self.svn.revert(&trash.versioned)?;
+        if !self.versioned.is_empty() {
+            svn.revert(&self.versioned)?;
         }
-        for target in &trash.targets {
-            let from = trash.dir.join(target);
+        for target in &self.targets {
+            let from = self.dir.join(target);
             if exists(&from) {
-                copy_tree(&from, &self.svn.dir.join(target))
+                copy_tree(&from, &svn.dir.join(target))
                     .map_err(|e| format!("could not restore {target}: {e}"))?;
             }
         }
-        if !trash.added.is_empty() {
-            self.svn.add_shallow(&trash.added)?;
+        if !self.added.is_empty() {
+            svn.add_shallow(&self.added)?;
         }
         Ok(())
     }

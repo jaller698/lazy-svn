@@ -63,31 +63,43 @@ vim.keymap.set("n", "<leader>sv", "<cmd>LazySVN<cr>", { desc = "Open lazySVN" })
 
 ## Keybindings inside lazySVN
 
-Press `?` in the app for the full list.
+The keys follow [lazygit](https://github.com/jesseduffield/lazygit) where it has the same action. The bottom line shows the main keys of the current panel, and `?` lists all of them.
 
 | Key | Where | Action |
 |-----|-------|--------|
-| `j` / `k` | everywhere | Move down / up, or scroll the diff |
-| `Tab`, `1`–`4` | everywhere | Switch between panels |
-| `r` | all but Files | Refresh everything |
+| `j` / `k`, `↓` / `↑` | everywhere | Move down / up, or scroll the diff |
+| `,` / `.`, `<` / `>` | everywhere | Previous / next page, top / bottom |
+| `h` / `l`, `←` / `→`, `Tab` | side panels | Previous / next panel |
+| `1`, `2`, `3`, `0` or `4` | everywhere | Go to Files, Branches, Revisions or Diff |
+| `J` / `K`, `PgDn` / `PgUp` | everywhere | Scroll the diff from any panel |
+| `/`, then `n` / `N` | everywhere | Search in the panel, next / previous match |
+| `r` | everywhere | Refresh everything |
+| `@` | everywhere | Show or hide the command log |
+| `Esc` | everywhere | Go back, or end the search |
 | `?` / `q` | everywhere | Help / quit |
-| `Space` | Files | Mark a file, or everything in a folder |
-| `Enter` | Files | Fold or unfold a folder |
-| `a` | Files | Add marked files, or all unversioned files if none are marked |
+| `Space` / `a` | Files | Mark a file or folder / mark everything |
+| `Enter` | Files | Go to the diff of a file, or fold a folder |
 | `c` | Files | Commit marked files, or everything if none are marked. `Ctrl+S` sends it |
-| `d` / `u` | Files | Delete / undo the last delete |
-| `r` | Files | Revert the file or folder under the cursor |
+| `d` | Files | Discard the changes in the file or folder under the cursor |
+| `A` | Files | Add marked files to SVN, or all unversioned files if none are marked |
+| `D` / `z` | Files | Delete from SVN / undo the last delete |
 | `i` | Files | Hide the file by adding it to `~/.config/lazysvn/ignore` |
-| `Enter` | Branches | Switch the working copy to the branch |
-| `Enter` | Revisions | Update to the revision |
-| `f` | Revisions | Browse the files changed in the revision |
-| `l` | Revisions | Load 50 more revisions |
-| `{` / `}` | Diff | Previous / next hunk |
-| `x` | Diff | Revert the highlighted hunk |
+| `Space` or `Enter` | Branches | Switch the working copy to the branch |
+| `Enter` | Revisions | Browse the files changed in the revision |
+| `Space` | Revisions | Update the working copy to the revision |
+| `L` | Revisions | Load 50 more revisions. This also happens at the end of the list |
+| `h` / `l`, `←` / `→` | Diff | Previous / next hunk |
+| `d` | Diff | Discard the highlighted hunk |
 | `o` | Diff | Open the diff in Neovim |
+
+The mouse works too: click a panel or a row, and scroll with the wheel.
+
+SVN runs in the background. Changed files are reloaded every 10 seconds, and new revisions are fetched every minute.
 
 The Branches panel expects the usual layout, with `trunk` and `branches` next to each other.
 
 ## Development
+
+All keys are in one table in `src/keys.rs`. The help and the bottom line are made from it.
 
 `cargo test` runs the real `svn` and `svnadmin` against temporary repositories, so Subversion has to be installed.

@@ -16,18 +16,19 @@ pub enum ActiveWindow {
     Diff,
     Commit,
     Help,
-    /// Shown when the user presses 'd'; waits for y/n confirmation.
+    /// Asks whether to delete; waits for y/n confirmation.
     ConfirmDelete,
-    /// Shown when the user presses 'r' in files; waits for y/n confirmation.
+    /// Asks whether to discard changes; waits for y/n confirmation.
     ConfirmRevert,
-    /// Shown when the user presses 'x' in the diff; waits for y/n confirmation.
+    /// Asks whether to discard a hunk; waits for y/n confirmation.
     ConfirmRevertHunk,
-    /// Shown when the user presses Enter on a branch; waits for y/n confirmation.
+    /// Asks whether to switch branches; waits for y/n confirmation.
     ConfirmSwitch,
-    /// Shown when the user presses 'i'; waits for y/n confirmation.
+    /// Asks whether to ignore a file; waits for y/n confirmation.
     ConfirmIgnore,
 }
 
+#[derive(Debug, Clone)]
 pub struct SvnFile {
     pub status: String,
     pub path: String,
@@ -82,102 +83,3 @@ pub enum FileTreeNode {
         depth: usize,
     },
 }
-pub struct Keybinding {
-    pub key: &'static str,
-    pub description: &'static str,
-}
-
-pub const KEYBINDINGS: &[Keybinding] = &[
-    Keybinding {
-        key: "?",
-        description: "Show/hide this help window",
-    },
-    Keybinding {
-        key: "q",
-        description: "Quit",
-    },
-    Keybinding {
-        key: "Tab",
-        description: "Switch to next panel",
-    },
-    Keybinding {
-        key: "1",
-        description: "Switch to Files panel",
-    },
-    Keybinding {
-        key: "2",
-        description: "Switch to Branches panel",
-    },
-    Keybinding {
-        key: "3",
-        description: "Switch to Revisions panel",
-    },
-    Keybinding {
-        key: "4",
-        description: "Switch to Diff panel",
-    },
-    Keybinding {
-        key: "f",
-        description: "Browse files changed in selected revision (Revisions panel only)",
-    },
-    Keybinding {
-        key: "x",
-        description: "Revert the highlighted hunk (Diff panel, modified files only, asks for confirmation)",
-    },
-    Keybinding {
-        key: "j",
-        description: "Move down / scroll diff down",
-    },
-    Keybinding {
-        key: "k",
-        description: "Move up / scroll diff up",
-    },
-    Keybinding {
-        key: "}",
-        description: "Jump to next hunk (Diff panel only)",
-    },
-    Keybinding {
-        key: "{",
-        description: "Jump to previous hunk (Diff panel only)",
-    },
-    Keybinding {
-        key: "o",
-        description: "Open current file diff in Neovim diff view (Diff panel only)",
-    },
-    Keybinding {
-        key: "r",
-        description: "Revert the file or folder under the cursor (Files panel, asks for confirmation) / Refresh all data (other panels)",
-    },
-    Keybinding {
-        key: "l",
-        description: "Load 50 more revisions (Revisions panel only)",
-    },
-    Keybinding {
-        key: "Enter",
-        description: "Fold a folder (Files) / Switch to a branch (Branches) / Update to a revision (Revisions)",
-    },
-    Keybinding {
-        key: "Space",
-        description: "Select file / select all children of a folder (Files panel only)",
-    },
-    Keybinding {
-        key: "a",
-        description: "Add marked unversioned files (Files panel only)",
-    },
-    Keybinding {
-        key: "d",
-        description: "Delete marked files/folders via svn delete (Files panel only, asks for confirmation)",
-    },
-    Keybinding {
-        key: "u",
-        description: "Undo the last delete, including uncommitted changes (Files panel only, one level)",
-    },
-    Keybinding {
-        key: "c",
-        description: "Open commit popup, Ctrl+S commits (Files panel only)",
-    },
-    Keybinding {
-        key: "i",
-        description: "Ignore hovered file — adds it to ~/.config/lazysvn/ignore (Files panel only, asks for confirmation)",
-    },
-];

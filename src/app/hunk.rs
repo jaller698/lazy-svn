@@ -21,7 +21,7 @@ impl App {
     /// The hunk at the top of the Diff panel, as its number and the line where
     /// it starts. Above the first hunk, this is the first one.
     pub fn current_hunk(&self) -> Option<(usize, usize)> {
-        let top = self.diff_scroll as usize;
+        let top = self.diff_scroll;
         self.hunk_starts()
             .enumerate()
             .take_while(|&(n, start)| n == 0 || start <= top)
@@ -30,7 +30,7 @@ impl App {
 
     /// Prepare to revert the current hunk, and ask the user to confirm.
     pub fn revert_current_hunk(&mut self) {
-        let Some(path) = self.current_diff_file.clone() else {
+        let Some(path) = self.current_diff_file().map(str::to_string) else {
             self.show_error("Only changes in a file from the Files panel can be reverted");
             return;
         };
@@ -47,17 +47,6 @@ impl App {
             return;
         };
 
-        let diff = match self.svn.diff_file_bytes(&path) {
-            Ok(diff) => diff,
-            Err(e) => return self.show_error(e),
-        };
-        let fresh = Self::style_diff_output(&String::from_utf8_lossy(&diff));
-        if fresh != self.current_diff {
-            self.refresh_diff();
-            self.show_error("The file has changed. Check the new diff and try again");
-            return;
-        }
-
         let end = self
             .hunk_starts()
             .find(|&next| next > start)
@@ -66,7 +55,7 @@ impl App {
             path,
             lines: self.current_diff[start..end].to_vec(),
             index,
-            diff,
+            diff: self.diff_bytes.clone(),
         });
         self.active_window = ActiveWindow::ConfirmRevertHunk;
     }
@@ -77,7 +66,9 @@ impl App {
         let Some(target) = self.hunk_target.take() else {
             return;
         };
-        let scroll = self.diff_scroll;
+        if self.is_busy() {
+            return;
+        }
         match self.revert_hunk(&target) {
             Ok(()) => {
                 info!("Reverted hunk {} of {}", target.index + 1, target.path);
@@ -86,9 +77,6 @@ impl App {
             Err(e) => self.show_error(e),
         }
         self.refresh_status();
-        // Move to the nearest hunk that is left, so that it can be reverted too.
-        self.diff_scroll = scroll;
-        self.diff_scroll = self.current_hunk().map_or(0, |(_, start)| start as u16);
     }
 
     fn revert_hunk(&self, target: &HunkTarget) -> Result<(), String> {

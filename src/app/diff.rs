@@ -1,39 +1,110 @@
 //! The Diff panel: loading, colouring and scrolling diffs.
 
-use super::App;
+use super::{App, DiffSource};
+use crate::jobs::Slot;
+use crate::svn::Svn;
 use crate::types::FileTreeNode;
 use log::debug;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 impl App {
     /// Show the diff of the file under the cursor. On a folder this does nothing.
     pub fn refresh_diff(&mut self) {
-        if let Some(i) = self.file_list_state.selected() {
-            if let Some(FileTreeNode::File { path, status, .. }) = self.visible_items.get(i) {
-                let path = path.clone();
-                debug!("Fetching diff for file: {}", path);
-                let output = if status == "?" {
-                    "Not under version control yet. Press a in the Files panel to add it.".into()
-                } else {
-                    // On failure the reason takes the place of the diff.
-                    self.svn.diff_file(&path).unwrap_or_else(|e| e)
-                };
+        let node = self
+            .file_list_state
+            .selected()
+            .and_then(|i| self.visible_items.get(i));
+        if let Some(FileTreeNode::File { path, status, .. }) = node {
+            let (path, status) = (path.clone(), status.clone());
+            self.load_file_diff(path, &status, false);
+        }
+    }
 
-                self.current_diff = Self::style_diff_output(&output);
-                self.diff_scroll = 0;
-                self.current_diff_file = Some(path);
+    fn load_file_diff(&mut self, path: String, status: &str, quiet: bool) {
+        debug!("Fetching diff for file: {path}");
+        let source = DiffSource::File(path.clone());
+        if status == "?" {
+            let text = "Not under version control yet. Press A in the Files panel to add it.";
+            self.jobs.cancel(Slot::Diff);
+            self.show_diff(source, None, text.into());
+            return;
+        }
+        self.load_diff(source, None, quiet, move |svn| svn.diff_file(&path));
+    }
+
+    /// Fetch a diff in the background, then show it below `heading`.
+    /// If that fails, the reason takes the place of the diff.
+    pub(super) fn load_diff(
+        &mut self,
+        source: DiffSource,
+        heading: Option<String>,
+        quiet: bool,
+        fetch: impl FnOnce(&Svn) -> Result<Vec<u8>, String> + Send + 'static,
+    ) {
+        let label = if quiet { "" } else { "Loading diff" };
+        self.jobs.start(Slot::Diff, label, &self.svn, move |svn| {
+            let diff = fetch(svn).unwrap_or_else(String::into_bytes);
+            Box::new(move |app| app.show_diff(source, heading, diff))
+        });
+    }
+
+    fn show_diff(&mut self, source: DiffSource, heading: Option<String>, diff: Vec<u8>) {
+        let heading_style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+        self.current_diff = heading
+            .map(|text| Line::from(Span::styled(text, heading_style)))
+            .into_iter()
+            .chain(Self::style_diff_output(&String::from_utf8_lossy(&diff)))
+            .collect();
+        self.diff_bytes = diff;
+        // When the same diff is reloaded, stay in place.
+        self.diff_scroll = if self.diff_source == source {
+            self.diff_scroll.min(self.last_diff_line())
+        } else {
+            0
+        };
+        self.diff_source = source;
+    }
+
+    pub(super) fn clear_diff(&mut self) {
+        self.jobs.cancel(Slot::Diff);
+        self.show_diff(DiffSource::Nothing, None, Vec::new());
+    }
+
+    /// The file whose uncommitted changes are shown, if any.
+    pub fn current_diff_file(&self) -> Option<&str> {
+        match &self.diff_source {
+            DiffSource::File(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// After files may have changed on disk, reload the diff that is shown.
+    pub(super) fn update_shown_diff(&mut self) {
+        // A diff that is being loaded is up to date anyway.
+        if self.jobs.is_running(Slot::Diff) {
+            return;
+        }
+        let Some(path) = self.current_diff_file().map(str::to_string) else {
+            return;
+        };
+        match self.file_list.iter().find(|f| f.path == path) {
+            Some(file) => {
+                let status = file.status.clone();
+                self.load_file_diff(path, &status, true);
+            }
+            None => {
+                // Committed or reverted. Go on with the file under the cursor.
+                self.clear_diff();
+                self.refresh_diff();
             }
         }
     }
 
-    /// After files changed on disk, replace a file diff that is out of date.
-    pub(super) fn update_shown_diff(&mut self) {
-        if self.current_diff_file.take().is_some() {
-            self.current_diff = Vec::new();
-            self.diff_scroll = 0;
-            self.refresh_diff();
-        }
+    pub(super) fn last_diff_line(&self) -> usize {
+        self.current_diff.len().saturating_sub(1)
     }
 
     pub(super) fn style_diff_output(output: &str) -> Vec<Line<'static>> {
@@ -63,29 +134,26 @@ impl App {
     }
 
     pub fn scroll_diff_down(&mut self) {
-        let max_scroll = self.current_diff.len().saturating_sub(1) as u16;
-        if self.diff_scroll < max_scroll {
-            self.diff_scroll += 1;
-        }
+        self.scroll_diff(1);
     }
 
     pub fn scroll_diff_up(&mut self) {
-        self.diff_scroll = self.diff_scroll.saturating_sub(1);
+        self.scroll_diff(-1);
     }
 
     pub fn scroll_diff_next_hunk(&mut self) {
-        let current = self.diff_scroll as usize;
+        let current = self.diff_scroll;
         let next = self.hunk_starts().find(|&i| i > current);
         if let Some(next) = next {
-            self.diff_scroll = next as u16;
+            self.diff_scroll = next;
         }
     }
 
     pub fn scroll_diff_prev_hunk(&mut self) {
-        let current = self.diff_scroll as usize;
+        let current = self.diff_scroll;
         let previous = self.hunk_starts().take_while(|&i| i < current).last();
         if let Some(previous) = previous {
-            self.diff_scroll = previous as u16;
+            self.diff_scroll = previous;
         }
     }
 
@@ -133,6 +201,7 @@ mod tests {
     #[test]
     fn test_scroll_diff_up_decrements() {
         let mut app = App::test_new();
+        app.current_diff = diff_with_hunks();
         app.diff_scroll = 3;
 
         app.scroll_diff_up();

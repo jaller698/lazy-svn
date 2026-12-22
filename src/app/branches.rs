@@ -4,7 +4,8 @@
 //! next to each other in the project folder.
 
 use super::App;
-use crate::svn;
+use crate::jobs::Slot;
+use crate::svn::{self, Svn};
 use crate::types::{ActiveWindow, Branch};
 use log::{debug, info};
 
@@ -33,11 +34,55 @@ fn parse_layout(url: &str, repository_root: &str) -> Option<Layout> {
     })
 }
 
+fn load_branches(svn: &Svn) -> Result<Vec<Branch>, String> {
+    let info = svn.root_info()?;
+    let field = |key| svn::parse_info_field(&info, key).ok_or("No working copy URL found");
+    let url = field("URL")?;
+    let layout = parse_layout(&url, &field("Repository Root")?)
+        .ok_or("This working copy is not in a trunk or branches folder")?;
+
+    let branch = |name: String, folder: String| {
+        let branch_url = format!("{}/{folder}{}", layout.project_url, layout.subfolder);
+        Branch {
+            name,
+            is_current: branch_url == url,
+            url: branch_url,
+        }
+    };
+    let folders = svn::parse_folders(&svn.list(&layout.project_url)?);
+    let has = |name: &str| folders.iter().any(|f| f == name);
+    let mut branches = Vec::new();
+    if has("trunk") {
+        branches.push(branch("trunk".into(), "trunk".into()));
+    }
+    if has("branches") {
+        let output = svn.list(&format!("{}/branches", layout.project_url))?;
+        for name in svn::parse_folders(&output) {
+            let folder = format!("branches/{}", svn::url_encode(&name));
+            branches.push(branch(name, folder));
+        }
+    }
+    Ok(branches)
+}
+
 impl App {
     pub fn refresh_branches(&mut self) {
         debug!("Refreshing branch list");
+        let label = "Loading branches";
+        self.jobs.start(Slot::Branches, label, &self.svn, |svn| {
+            let result = load_branches(svn);
+            Box::new(move |app| app.show_branches(result))
+        });
+    }
+
+    fn show_branches(&mut self, result: Result<Vec<Branch>, String>) {
+        let selected = self
+            .branch_list_state
+            .selected()
+            .and_then(|i| self.branch_list.get(i))
+            .map(|b| b.name.clone());
         self.branch_error = None;
-        match self.load_branches() {
+        match result {
             Ok(branches) => self.branch_list = branches,
             Err(e) => {
                 self.branch_list = Vec::new();
@@ -46,49 +91,13 @@ impl App {
         }
         info!("Branch list: {} branch(es) loaded", self.branch_list.len());
 
-        let len = self.branch_list.len();
-        let selected = match self.branch_list_state.selected() {
-            _ if len == 0 => None,
-            Some(i) => Some(i.min(len - 1)),
-            None => Some(
-                self.branch_list
-                    .iter()
-                    .position(|b| b.is_current)
-                    .unwrap_or(0),
-            ),
-        };
-        self.branch_list_state.select(selected);
-    }
-
-    fn load_branches(&self) -> Result<Vec<Branch>, String> {
-        let info = self.svn.root_info()?;
-        let field = |key| svn::parse_info_field(&info, key).ok_or("No working copy URL found");
-        let url = field("URL")?;
-        let layout = parse_layout(&url, &field("Repository Root")?)
-            .ok_or("This working copy is not in a trunk or branches folder")?;
-
-        let branch = |name: String, folder: String| {
-            let branch_url = format!("{}/{folder}{}", layout.project_url, layout.subfolder);
-            Branch {
-                name,
-                is_current: branch_url == url,
-                url: branch_url,
-            }
-        };
-        let folders = svn::parse_folders(&self.svn.list(&layout.project_url)?);
-        let has = |name: &str| folders.iter().any(|f| f == name);
-        let mut branches = Vec::new();
-        if has("trunk") {
-            branches.push(branch("trunk".into(), "trunk".into()));
-        }
-        if has("branches") {
-            let output = self.svn.list(&format!("{}/branches", layout.project_url))?;
-            for name in svn::parse_folders(&output) {
-                let folder = format!("branches/{}", svn::url_encode(&name));
-                branches.push(branch(name, folder));
-            }
-        }
-        Ok(branches)
+        // Stay on the same branch, or start on the current one.
+        let position =
+            |matches: &dyn Fn(&Branch) -> bool| self.branch_list.iter().position(matches);
+        let cursor = position(&|b| Some(&b.name) == selected.as_ref())
+            .or_else(|| position(&|b| b.is_current))
+            .or_else(|| position(&|_| true));
+        self.branch_list_state.select(cursor);
     }
 
     /// Ask the user to confirm switching to the selected branch.
@@ -111,30 +120,36 @@ impl App {
         let Some(branch) = self.switch_target.take() else {
             return;
         };
+        if self.is_busy() {
+            return;
+        }
         info!("Switching to {}", branch.url);
-        let result = self.svn.root_info().and_then(|info| {
-            let root = svn::parse_info_field(&info, "Working Copy Root Path")
-                .ok_or("No working copy root found")?;
-            self.svn.switch(&branch.url, &root)
+        self.start_action(&format!("Switching to {}", branch.name), move |svn| {
+            let result = svn.root_info().and_then(|info| {
+                let root = svn::parse_info_field(&info, "Working Copy Root Path")
+                    .ok_or("No working copy root found")?;
+                svn.switch(&branch.url, &root)
+            });
+            Box::new(move |app| {
+                match result {
+                    Ok(output) => {
+                        // The log belongs to the old branch. Start again at the top.
+                        app.revision_list_state.select(None);
+                        app.revision_files_of = None;
+                        if svn::has_conflicts(&output) {
+                            app.show_error(format!(
+                                "Switched to {}, with conflicts to resolve",
+                                branch.name
+                            ));
+                        } else {
+                            app.show_info(format!("Switched to {}", branch.name));
+                        }
+                    }
+                    Err(e) => app.show_error(e),
+                }
+                app.refresh_all();
+            })
         });
-        let switched = result.is_ok();
-        // Refreshing may replace the message, so it is shown afterwards.
-        self.refresh_status();
-        self.refresh_branches();
-        if switched {
-            // The log belongs to the old branch. Start again at the top.
-            self.revision_list_state.select(None);
-            self.refresh_log();
-            self.refresh_diff();
-        }
-        match result {
-            Ok(output) if svn::has_conflicts(&output) => self.show_error(format!(
-                "Switched to {}, with conflicts to resolve",
-                branch.name
-            )),
-            Ok(_) => self.show_info(format!("Switched to {}", branch.name)),
-            Err(e) => self.show_error(e),
-        }
     }
 
     pub fn next_branch(&mut self) {

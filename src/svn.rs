@@ -5,8 +5,11 @@
 use crate::types::{SvnFile, SvnRevision, SvnRevisionFile};
 use log::{debug, error};
 use std::ffi::OsStr;
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 const LOG_SEPARATOR: &str =
     "------------------------------------------------------------------------";
@@ -19,24 +22,173 @@ const LOG_SEPARATOR: &str =
 pub struct Svn {
     /// The directory that `svn status` paths are relative to.
     pub dir: PathBuf,
+    cancel: Cancel,
+    command_log: CommandLog,
+}
+
+/// The commands that changed something or failed, for the user to look back at.
+#[derive(Clone, Default)]
+pub struct CommandLog(Arc<Mutex<Vec<LoggedCommand>>>);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoggedCommand {
+    pub text: String,
+    /// The first line of the error, if it failed.
+    pub error: Option<String>,
+}
+
+/// How many commands to remember.
+const MAX_LOGGED_COMMANDS: usize = 100;
+
+impl CommandLog {
+    fn add(&self, text: String, error: Option<&String>) {
+        let error = error.map(|e| e.lines().next().unwrap_or_default().to_string());
+        let command = LoggedCommand { text, error };
+        let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Without a connection, auto-refresh would repeat the same failure.
+        if command.error.is_some() && log.last() == Some(&command) {
+            return;
+        }
+        if log.len() == MAX_LOGGED_COMMANDS {
+            log.remove(0);
+        }
+        log.push(command);
+    }
+
+    /// The latest `count` commands, oldest first.
+    pub fn latest(&self, count: usize) -> Vec<LoggedCommand> {
+        let log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        log[log.len().saturating_sub(count)..].to_vec()
+    }
+}
+
+/// The command as the user would type it, without the password.
+fn command_text(args: &[String]) -> String {
+    let mut text = "svn".to_string();
+    let mut hide_next = false;
+    for arg in args {
+        let safe = |c: char| c.is_alphanumeric() || "-_./:=@^~%+,".contains(c);
+        text.push(' ');
+        if hide_next {
+            text.push_str("***");
+        } else if !arg.is_empty() && arg.chars().all(safe) {
+            text.push_str(arg);
+        } else {
+            let one_line = arg.replace('\n', " ");
+            text.push_str(&format!("'{}'", one_line.replace('\'', "'\\''")));
+        }
+        hide_next = arg == "--password" && !hide_next;
+    }
+    text
 }
 
 pub type SvnResult = Result<String, String>;
 
+/// Stops the `svn` process of a background job from another thread.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Mutex<CancelState>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    child: Option<Child>,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        let mut state = self.lock();
+        state.cancelled = true;
+        if let Some(child) = &mut state.child {
+            // An error here means that the process has already ended.
+            let _ = child.kill();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CancelState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `command` to its end, or until it is cancelled.
+    /// Returns `None` if it was cancelled.
+    fn run(&self, command: &mut Command) -> io::Result<Option<Output>> {
+        let (mut out_pipe, mut err_pipe) = {
+            let mut state = self.lock();
+            if state.cancelled {
+                return Ok(None);
+            }
+            let mut child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let pipes = (child.stdout.take(), child.stderr.take());
+            state.child = Some(child);
+            pipes
+        };
+
+        // Read both pipes at once. Otherwise svn blocks when one is full.
+        let (stdout, stderr) = thread::scope(|scope| {
+            let errors = scope.spawn(|| read_all(&mut err_pipe));
+            let stdout = read_all(&mut out_pipe);
+            (stdout, errors.join().unwrap_or_else(|_| Ok(Vec::new())))
+        });
+
+        let mut state = self.lock();
+        let Some(mut child) = state.child.take() else {
+            return Ok(None);
+        };
+        let status = child.wait()?;
+        if state.cancelled {
+            return Ok(None);
+        }
+        Ok(Some(Output {
+            status,
+            stdout: stdout?,
+            stderr: stderr?,
+        }))
+    }
+}
+
+fn read_all(pipe: &mut Option<impl Read>) -> io::Result<Vec<u8>> {
+    let mut content = Vec::new();
+    if let Some(pipe) = pipe {
+        pipe.read_to_end(&mut content)?;
+    }
+    Ok(content)
+}
+
 impl Svn {
+    pub fn new(dir: PathBuf) -> Svn {
+        Svn {
+            dir,
+            cancel: Cancel::default(),
+            command_log: CommandLog::default(),
+        }
+    }
+
+    /// The same working copy, with commands that `cancel` can stop.
+    pub fn with_cancel(&self, cancel: Cancel) -> Svn {
+        Svn {
+            cancel,
+            ..self.clone()
+        }
+    }
+
+    pub fn command_log(&self) -> &CommandLog {
+        &self.command_log
+    }
+
     fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Vec<u8>, String> {
         let name = args
             .first()
             .map(|a| a.as_ref().to_string_lossy().into_owned())
             .unwrap_or_default();
-        let result = Command::new("svn")
-            .args(args)
-            .current_dir(&self.dir)
-            .stdin(Stdio::null())
-            .output();
-        match result {
-            Ok(output) if output.status.success() => Ok(output.stdout),
-            Ok(output) => {
+        let mut command = Command::new("svn");
+        command.args(args).current_dir(&self.dir);
+        let result = match self.cancel.run(&mut command) {
+            Ok(None) => return Err("Cancelled".to_string()),
+            Ok(Some(output)) if output.status.success() => Ok(output.stdout),
+            Ok(Some(output)) => {
                 let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 error!("svn {name} failed: {message}");
                 if message.is_empty() {
@@ -49,7 +201,18 @@ impl Svn {
                 error!("Failed to run svn {name}: {e}");
                 Err(format!("Could not run svn: {e}"))
             }
+        };
+
+        const CHANGES: [&str; 6] = ["add", "commit", "delete", "revert", "switch", "update"];
+        if result.is_err() || CHANGES.contains(&name.as_str()) {
+            let args: Vec<String> = args
+                .iter()
+                .map(|a| a.as_ref().to_string_lossy().into_owned())
+                .collect();
+            self.command_log
+                .add(command_text(&args), result.as_ref().err());
         }
+        result
     }
 
     fn text<S: AsRef<OsStr>>(&self, args: &[S]) -> SvnResult {
@@ -89,19 +252,16 @@ impl Svn {
     }
 
     /// The working-copy changes in one file, always as a unified diff.
-    pub fn diff_file(&self, path: &str) -> SvnResult {
-        self.diff_file_bytes(path)
-            .map(|out| String::from_utf8_lossy(&out).into_owned())
-    }
-
-    /// Like `diff_file`, without assuming that the file is UTF-8.
-    pub fn diff_file_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+    /// Diffs are bytes, because files may not be UTF-8.
+    pub fn diff_file(&self, path: &str) -> Result<Vec<u8>, String> {
         self.run(&["diff", "--internal-diff", &peg(path)])
     }
 
     /// The changes made in `revision`, optionally limited to one path or URL.
-    pub fn diff_revision(&self, revision: &str, target: Option<&str>) -> SvnResult {
-        self.on_paths(&["diff", "-c", revision], target.as_slice())
+    pub fn diff_revision(&self, revision: &str, target: Option<&str>) -> Result<Vec<u8>, String> {
+        let mut args = vec!["diff".to_string(), "-c".into(), revision.into()];
+        args.extend(target.map(peg));
+        self.run(&args)
     }
 
     /// The list of files changed in `revision`.
@@ -152,7 +312,7 @@ impl Svn {
         message: &str,
         username: &str,
         password: &str,
-        paths: &[String],
+        paths: &[&str],
     ) -> SvnResult {
         debug!("Committing {paths:?} as '{username}'");
         let mut args = vec!["commit", "-m", message];
@@ -313,6 +473,33 @@ mod tests {
     fn test_peg_protects_paths_with_at_sign() {
         assert_eq!(peg("a.txt"), "a.txt");
         assert_eq!(peg("icon@2x.png"), "icon@2x.png@");
+    }
+
+    #[test]
+    fn test_command_text_hides_the_password() {
+        let args = [
+            "commit",
+            "-m",
+            "it's\ndone",
+            "--password",
+            "secret",
+            "a.txt",
+        ];
+        let text = command_text(&args.map(str::to_string));
+        assert_eq!(text, r"svn commit -m 'it'\''s done' --password *** a.txt");
+    }
+
+    #[test]
+    fn test_command_log_does_not_repeat_a_failure() {
+        let log = CommandLog::default();
+        let error = "E170013: no connection\nmore".to_string();
+        log.add("svn log".into(), Some(&error));
+        log.add("svn log".into(), Some(&error));
+        log.add("svn add a".into(), None);
+        log.add("svn add a".into(), None);
+        let commands = log.latest(10);
+        assert_eq!(commands.len(), 3);
+        assert_eq!(commands[0].error.as_deref(), Some("E170013: no connection"));
     }
 
     #[test]

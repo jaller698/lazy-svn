@@ -2,18 +2,22 @@
 //!
 //! Each submodule adds the `App` methods for one panel or feature.
 
+mod actions;
 mod branches;
 mod commit;
+mod cursor;
 mod diff;
 mod files;
 mod hunk;
 mod ignore;
 mod nvim;
 mod revisions;
+mod search;
 #[cfg(test)]
 mod svn_tests;
 mod trash;
 
+use crate::jobs::{Jobs, Slot};
 use crate::paths::Paths;
 use crate::svn::Svn;
 use crate::types::{
@@ -23,27 +27,61 @@ use ratatui::text::Line;
 use ratatui::widgets::ListState;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+pub use cursor::PanelAreas;
 use hunk::HunkTarget;
+pub use search::Search;
 use trash::Trash;
 
 const REVISION_LOAD_BATCH_SIZE: usize = 50;
 
-/// A message for the status bar. It goes away at the next key press.
+/// How often to look for changed files, as in lazygit.
+const FILES_INTERVAL: Duration = Duration::from_secs(10);
+/// How often to ask the server for new revisions, as in lazygit.
+const LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// A message at the bottom of the screen.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Notice {
     pub text: String,
     pub is_error: bool,
+    shown_at: Instant,
+}
+
+/// What the Diff panel shows.
+#[derive(Debug, PartialEq, Clone)]
+pub enum DiffSource {
+    Nothing,
+    /// The uncommitted changes in a file.
+    File(String),
+    /// Everything that changed in a revision, given as its number.
+    Revision(String),
+    /// One file in a revision.
+    RevisionFile {
+        revision: String,
+        path: String,
+        status: String,
+    },
 }
 
 pub struct App {
     pub svn: Svn,
     pub paths: Paths,
+    pub jobs: Jobs,
     pub notice: Option<Notice>,
     pub active_window: ActiveWindow,
     /// Window that was active before the help popup was opened; used to
     /// restore focus when help is closed.
     pub prev_window: Option<ActiveWindow>,
+    /// The first visible line of the help.
+    pub help_scroll: usize,
+    /// The panel to go back to from the diff.
+    pub diff_opened_from: ActiveWindow,
+    pub search: Option<Search>,
+    pub show_command_log: bool,
+    /// Where the panels are on the screen, set when they are drawn.
+    pub areas: PanelAreas,
     pub file_list: Vec<SvnFile>,
     pub file_list_state: ListState,
     /// Flat list of tree entries currently visible (respects collapsed dirs).
@@ -57,10 +95,11 @@ pub struct App {
     pub branch_error: Option<String>,
     pub branch_list_state: ListState,
     pub current_diff: Vec<Line<'static>>,
-    pub diff_scroll: u16,
-    /// The working-copy file path whose diff is currently shown, or `None`
-    /// when the diff shows a revision or nothing.
-    pub current_diff_file: Option<String>,
+    /// The first visible line of the diff.
+    pub diff_scroll: usize,
+    pub diff_source: DiffSource,
+    /// The diff as SVN printed it. Files may not be UTF-8.
+    diff_bytes: Vec<u8>,
     pub revision_list: Vec<SvnRevision>,
     pub revision_log_limit: usize,
     pub revision_list_state: ListState,
@@ -68,6 +107,15 @@ pub struct App {
     /// `refresh_revision_files()`).
     pub revision_files: Vec<SvnRevisionFile>,
     pub revision_file_list_state: ListState,
+    /// The revision that `revision_files` belongs to.
+    revision_files_of: Option<String>,
+    /// When the files and the log were last loaded.
+    status_loaded_at: Instant,
+    log_loaded_at: Instant,
+    /// Whether the marks from the last run have been restored.
+    selection_restored: bool,
+    /// Set when the user quits while an action is still running.
+    pub quit_when_done: bool,
     pub working_copy_revision: Option<String>,
     pub repository_url: Option<String>,
     /// Commit message being composed in the commit popup.
@@ -106,21 +154,13 @@ pub struct App {
 impl App {
     /// Load everything for the working copy in the current directory.
     pub fn new() -> App {
-        let svn = Svn {
-            dir: PathBuf::from("."),
-        };
-        App::open(svn, Paths::from_env())
+        App::open(Svn::new(PathBuf::from(".")), Paths::from_env())
     }
 
     fn open(svn: Svn, paths: Paths) -> App {
         let mut app = App::empty(svn, paths);
         app.load_ignore_patterns();
-        app.refresh_status();
-        app.load_selection();
-        app.refresh_branches();
-        app.refresh_log();
-        // Loading the log shows a revision, but the cursor is on a file.
-        app.refresh_diff();
+        app.refresh_all();
         app
     }
 
@@ -129,9 +169,15 @@ impl App {
         App {
             svn,
             paths,
+            jobs: Jobs::new(),
             notice: None,
             active_window: ActiveWindow::ChangedFiles,
             prev_window: None,
+            help_scroll: 0,
+            diff_opened_from: ActiveWindow::ChangedFiles,
+            search: None,
+            show_command_log: true,
+            areas: PanelAreas::default(),
             file_list: Vec::new(),
             file_list_state: ListState::default(),
             visible_items: Vec::new(),
@@ -142,12 +188,18 @@ impl App {
             branch_list_state: ListState::default(),
             current_diff: vec![String::from("Select a file to see diff").into()],
             diff_scroll: 0,
-            current_diff_file: None,
+            diff_source: DiffSource::Nothing,
+            diff_bytes: Vec::new(),
             revision_list: Vec::new(),
             revision_log_limit: REVISION_LOAD_BATCH_SIZE,
             revision_list_state: ListState::default(),
             revision_files: Vec::new(),
             revision_file_list_state: ListState::default(),
+            revision_files_of: None,
+            status_loaded_at: Instant::now(),
+            log_loaded_at: Instant::now(),
+            selection_restored: false,
+            quit_when_done: false,
             working_copy_revision: None,
             repository_url: None,
             commit_message: String::new(),
@@ -170,10 +222,7 @@ impl App {
     pub fn test_new() -> App {
         // Nothing can exist here, so tests can't touch the real settings.
         let nowhere = PathBuf::from("/dev/null/lazy-svn-test");
-        let svn = Svn {
-            dir: nowhere.clone(),
-        };
-        App::empty(svn, Paths::in_home(nowhere))
+        App::empty(Svn::new(nowhere.clone()), Paths::in_home(nowhere))
     }
 
     /// Tell the user that something went wrong.
@@ -181,6 +230,7 @@ impl App {
         self.notice = Some(Notice {
             text: text.into(),
             is_error: true,
+            shown_at: Instant::now(),
         });
     }
 
@@ -189,12 +239,49 @@ impl App {
         self.notice = Some(Notice {
             text: text.into(),
             is_error: false,
+            shown_at: Instant::now(),
         });
     }
 
-    /// Return the output of an SVN command, or show its error.
-    fn or_show_error(&mut self, result: Result<String, String>) -> Option<String> {
-        result.map_err(|e| self.show_error(e)).ok()
+    /// Clear the message at a key press, unless it appeared only just now.
+    /// Results arrive at any time, so the user may be typing already.
+    pub fn dismiss_notice(&mut self) {
+        let is_old_enough = |notice: &Notice| {
+            let shown_for = Duration::from_secs(if notice.is_error { 3 } else { 1 });
+            notice.shown_at.elapsed() >= shown_for
+        };
+        if self.notice.as_ref().is_some_and(is_old_enough) {
+            self.notice = None;
+        }
+    }
+
+    /// Reload the files, the branches and the log.
+    pub fn refresh_all(&mut self) {
+        self.refresh_status();
+        self.refresh_branches();
+        self.refresh_log();
+    }
+
+    /// Reload what may have changed outside the app, when it is time to.
+    /// Failures are not shown: the user did not ask for this.
+    pub fn auto_refresh(&mut self) {
+        if self.jobs.is_running(Slot::Action) {
+            return;
+        }
+        if self.status_loaded_at.elapsed() >= FILES_INTERVAL && !self.jobs.is_running(Slot::Status)
+        {
+            self.load_status(true);
+        }
+        if self.log_loaded_at.elapsed() >= LOG_INTERVAL && !self.jobs.is_running(Slot::Log) {
+            self.load_log(true);
+        }
+    }
+
+    pub fn toggle_command_log(&mut self) {
+        self.show_command_log = !self.show_command_log;
+        if self.show_command_log && !self.areas.fits_command_log {
+            self.show_info("The command log shows up when the window is taller");
+        }
     }
 
     /// Open the help window, saving the current active window so it can be
@@ -202,6 +289,7 @@ impl App {
     pub fn open_help(&mut self) {
         self.prev_window = Some(self.active_window.clone());
         self.active_window = ActiveWindow::Help;
+        self.help_scroll = 0;
         log::debug!("Opened help window");
     }
 

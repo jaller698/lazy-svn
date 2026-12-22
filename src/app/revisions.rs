@@ -1,39 +1,135 @@
 //! The Revisions panel: the log, a revision's files, and updating to a revision.
 
-use super::App;
-use super::REVISION_LOAD_BATCH_SIZE;
+use super::{App, DiffSource, REVISION_LOAD_BATCH_SIZE};
+use crate::jobs::Slot;
 use crate::svn;
+use crate::types::{ActiveWindow, SvnRevision};
 use log::{debug, info, warn};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use std::time::Instant;
 
 impl App {
-    pub fn refresh_working_copy_revision(&mut self) {
-        debug!("Refreshing working copy revision info");
-        let result = self.svn.info();
-        let output = self.or_show_error(result).unwrap_or_default();
-
-        self.working_copy_revision = svn::parse_info_field(&output, "Revision");
-        self.repository_url = svn::parse_info_field(&output, "URL");
+    pub(super) fn set_working_copy_info(&mut self, info: &str) {
+        self.working_copy_revision = svn::parse_info_field(info, "Revision");
+        self.repository_url = svn::parse_info_field(info, "URL");
 
         match (&self.working_copy_revision, &self.repository_url) {
-            (Some(rev), Some(url)) => info!("Working copy: revision {rev}, url {url}"),
+            (Some(rev), Some(url)) => debug!("Working copy: revision {rev}, url {url}"),
             (Some(rev), None) => warn!("Working copy: revision {rev}, URL not found"),
             (None, _) => warn!("Could not determine working copy revision"),
         }
     }
 
     pub fn refresh_log(&mut self) {
-        debug!("Fetching SVN log");
-        let result = self.svn.log(self.revision_log_limit);
-        let output = self.or_show_error(result).unwrap_or_default();
-        self.revision_list = svn::parse_log(&output);
+        self.load_log(false);
+    }
 
-        if !self.revision_list.is_empty() && self.revision_list_state.selected().is_none() {
+    /// Fetch the log in the background. With `quiet`, nothing is shown while
+    /// it runs or if it fails.
+    pub(super) fn load_log(&mut self, quiet: bool) {
+        debug!("Fetching SVN log");
+        let label = if quiet { "" } else { "Loading revisions" };
+        let limit = self.revision_log_limit;
+        self.jobs.start(Slot::Log, label, &self.svn, move |svn| {
+            let result = svn.log(limit);
+            Box::new(move |app| {
+                app.log_loaded_at = Instant::now();
+                match result {
+                    Ok(output) => {
+                        let newest = app.newest_revision();
+                        app.show_log(svn::parse_log(&output));
+                        if quiet && newest.is_some() && app.newest_revision() > newest {
+                            app.announce_new_revisions(newest);
+                        }
+                    }
+                    Err(e) if !quiet => app.show_error(e),
+                    Err(_) => {}
+                }
+            })
+        });
+    }
+
+    fn show_log(&mut self, revisions: Vec<SvnRevision>) {
+        info!("SVN log: {} revision(s) loaded", revisions.len());
+        // Stay on the same revision when newer ones appear above it.
+        let selected = self.selected_revision().map(|r| r.revision.clone());
+        self.revision_list = revisions;
+        let position = self
+            .revision_list
+            .iter()
+            .position(|r| Some(&r.revision) == selected.as_ref());
+        if position.is_some() {
+            self.revision_list_state.select(position);
+        } else if self.revision_list.is_empty() {
+            self.revision_list_state.select(None);
+        } else {
             self.revision_list_state.select(Some(0));
-            self.refresh_revision_diff();
+            // The diff of a file goes first, also while the files are loading.
+            let shows_nothing = self.diff_source == DiffSource::Nothing
+                && self.file_list.is_empty()
+                && !self.jobs.is_running(Slot::Diff);
+            if shows_nothing || self.active_window == ActiveWindow::Revisions {
+                self.refresh_revision_diff();
+            }
         }
-        info!("SVN log: {} revision(s) loaded", self.revision_list.len());
+    }
+
+    fn newest_revision(&self) -> Option<u64> {
+        let newest = self.revision_list.first()?;
+        Self::revision_number(&newest.revision).parse().ok()
+    }
+
+    /// Tell the user what others committed after the revision `last_seen`.
+    fn announce_new_revisions(&mut self, last_seen: Option<u64>) {
+        // Something the user is still reading goes first.
+        if self.notice.is_some() {
+            return;
+        }
+        let is_new =
+            |r: &&SvnRevision| Self::revision_number(&r.revision).parse::<u64>().ok() > last_seen;
+        let new: Vec<&SvnRevision> = self.revision_list.iter().take_while(is_new).collect();
+        let text = match new.as_slice() {
+            [only] => format!(
+                "New: {} by {}: {}",
+                only.revision, only.author, only.message
+            ),
+            _ => format!("{} new revisions on the server", new.len()),
+        };
+        self.show_info(text);
+    }
+
+    /// Load older revisions when the cursor reaches the end of the list.
+    pub(super) fn load_more_at_end(&mut self) {
+        let is_at_end =
+            self.revision_list_state.selected() == self.revision_list.len().checked_sub(1);
+        // A list shorter than the limit already has everything.
+        let has_more = self.revision_list.len() >= self.revision_log_limit;
+        if is_at_end && has_more && !self.jobs.is_running(Slot::Log) {
+            self.load_more_revisions();
+        }
+    }
+
+    fn selected_revision(&self) -> Option<&SvnRevision> {
+        self.revision_list.get(self.revision_list_state.selected()?)
+    }
+
+    /// The number of the selected revision, without the leading `r`.
+    pub(super) fn selected_revision_number(&self) -> Option<String> {
+        let number = Self::revision_number(&self.selected_revision()?.revision);
+        let is_valid = !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
+        is_valid.then(|| number.to_string())
+    }
+
+    /// How many of the loaded revisions are newer than the working copy.
+    pub fn newer_revisions(&self) -> usize {
+        let number = |r: &str| r.parse::<u64>().ok();
+        let Some(current) = self.working_copy_revision.as_deref().and_then(number) else {
+            return 0;
+        };
+        self.revision_list
+            .iter()
+            .filter_map(|r| number(Self::revision_number(&r.revision)))
+            .filter(|&r| r > current)
+            .count()
     }
 
     fn increase_revision_log_limit(&mut self) {
@@ -56,78 +152,55 @@ impl App {
     }
 
     pub fn refresh_revision_diff(&mut self) {
-        if let Some(i) = self.revision_list_state.selected() {
-            if let Some(rev) = self.revision_list.get(i) {
-                let rev_num = Self::revision_number(&rev.revision);
-                debug!("Fetching diff for revision {rev_num}");
-                if !rev_num.chars().all(|c| c.is_ascii_digit()) {
-                    warn!("Invalid revision number: {rev_num}");
-                    self.current_diff = vec![Line::from("Invalid revision number".to_string())];
-                    self.diff_scroll = 0;
-                    self.current_diff_file = None;
-                    return;
-                }
-                let output = self
-                    .svn
-                    .diff_revision(rev_num, self.repository_url.as_deref())
-                    .unwrap_or_else(|e| e);
-                let revision_info = format!(
-                    "Revision {}: {} | {} | {}",
-                    rev.revision, rev.author, rev.date, rev.message
-                );
-                //format the diff output with colored lines and insert the revision info at the top
-                let revision_info = Line::from(Span::styled(
-                    revision_info,
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ));
-
-                let mut diff_lines = Self::style_diff_output(&output);
-                diff_lines.insert(0, Line::from(revision_info));
-                self.current_diff = diff_lines;
-
-                self.diff_scroll = 0;
-                self.current_diff_file = None;
-            }
-        }
-        self.refresh_revision_files();
+        let (Some(revision), Some(number)) =
+            (self.selected_revision(), self.selected_revision_number())
+        else {
+            return;
+        };
+        let heading = format!(
+            "Revision {}: {} | {} | {}",
+            revision.revision, revision.author, revision.date, revision.message
+        );
+        let url = self.repository_url.clone();
+        let source = DiffSource::Revision(number.clone());
+        self.load_diff(source, Some(heading), false, move |svn| {
+            svn.diff_revision(&number, url.as_deref())
+        });
     }
 
+    /// List the files changed in the selected revision, and show the first.
     pub fn refresh_revision_files(&mut self) {
+        let Some(number) = self.selected_revision_number() else {
+            return;
+        };
+        if self.revision_files_of.as_ref() == Some(&number) {
+            self.refresh_revision_file_diff();
+            return;
+        }
+        // Don't leave the files of another revision on screen.
         self.revision_files.clear();
-        let Some(i) = self.revision_list_state.selected() else {
-            self.revision_file_list_state.select(None);
-            return;
-        };
-        let Some(rev) = self.revision_list.get(i) else {
-            self.revision_file_list_state.select(None);
-            return;
-        };
+        self.revision_files_of = None;
+        self.revision_file_list_state.select(None);
 
-        let rev_num = Self::revision_number(&rev.revision);
-        if !rev_num.chars().all(|c| c.is_ascii_digit()) {
-            self.revision_file_list_state.select(None);
-            return;
-        }
-
-        let output = self
-            .svn
-            .diff_summary(rev_num, self.repository_url.as_deref())
-            .unwrap_or_default();
-        self.revision_files = svn::parse_diff_summary(&output);
-
-        if self.revision_files.is_empty() {
-            self.revision_file_list_state.select(None);
-            return;
-        }
-
-        let idx = self
-            .revision_file_list_state
-            .selected()
-            .unwrap_or(0)
-            .min(self.revision_files.len().saturating_sub(1));
-        self.revision_file_list_state.select(Some(idx));
+        let url = self.repository_url.clone();
+        let label = "Loading files in revision";
+        self.jobs
+            .start(Slot::RevisionFiles, label, &self.svn, move |svn| {
+                let result = svn.diff_summary(&number, url.as_deref());
+                Box::new(move |app| match result {
+                    Ok(output) => {
+                        app.revision_files = svn::parse_diff_summary(&output);
+                        app.revision_files_of = Some(number);
+                        if !app.revision_files.is_empty() {
+                            app.revision_file_list_state.select(Some(0));
+                        }
+                        if app.active_window == ActiveWindow::RevisionFiles {
+                            app.refresh_revision_file_diff();
+                        }
+                    }
+                    Err(e) => app.show_error(e),
+                })
+            });
     }
 
     pub fn next_revision(&mut self) {
@@ -147,6 +220,7 @@ impl App {
         };
         self.revision_list_state.select(Some(i));
         self.refresh_revision_diff();
+        self.load_more_at_end();
     }
 
     pub fn previous_revision(&mut self) {
@@ -166,6 +240,7 @@ impl App {
         };
         self.revision_list_state.select(Some(i));
         self.refresh_revision_diff();
+        self.load_more_at_end();
     }
 
     pub fn next_revision_file(&mut self) {
@@ -195,71 +270,52 @@ impl App {
     }
 
     pub fn refresh_revision_file_diff(&mut self) {
-        let Some(rev_idx) = self.revision_list_state.selected() else {
+        let selected = self.revision_file_list_state.selected();
+        let Some(file) = selected.and_then(|i| self.revision_files.get(i)) else {
             return;
         };
-        let Some(file_idx) = self.revision_file_list_state.selected() else {
+        let Some(number) = self.revision_files_of.clone() else {
             return;
         };
-        let Some(rev) = self.revision_list.get(rev_idx) else {
-            return;
+        let path = file.path.clone();
+        let source = DiffSource::RevisionFile {
+            revision: number.clone(),
+            path: path.clone(),
+            status: file.status.clone(),
         };
-        let Some(file) = self.revision_files.get(file_idx) else {
-            return;
-        };
-
-        let rev_num = Self::revision_number(&rev.revision);
-        if !rev_num.chars().all(|c| c.is_ascii_digit()) {
-            return;
-        }
-
-        let output = self
-            .svn
-            .diff_revision(rev_num, Some(&file.path))
-            .unwrap_or_else(|e| e);
-
-        let header = Line::from(Span::styled(
-            format!("Revision {} file: {}", rev.revision, file.path),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-        let mut diff_lines = Self::style_diff_output(&output);
-        diff_lines.insert(0, header);
-        self.current_diff = diff_lines;
-        self.current_diff_file = None;
-        self.diff_scroll = 0;
+        let heading = format!("Revision r{number} file: {path}");
+        self.load_diff(source, Some(heading), false, move |svn| {
+            svn.diff_revision(&number, Some(&path))
+        });
     }
 
     pub fn update_to_revision(&mut self) {
-        if let Some(i) = self.revision_list_state.selected() {
-            if let Some(rev) = self.revision_list.get(i) {
-                let rev_num = Self::revision_number(&rev.revision).to_string();
-                let rev_num = rev_num.as_str();
-                if !rev_num.chars().all(|c| c.is_ascii_digit()) {
-                    warn!("update_to_revision: invalid revision number: {rev_num}");
-                    return;
-                }
-                info!("Updating working copy to revision {rev_num}");
-                match self.svn.update(rev_num) {
-                    Ok(output) if svn::has_conflicts(&output) => {
-                        self.show_error(format!(
-                            "Updated to r{rev_num}, with conflicts to resolve"
-                        ));
-                    }
-                    Ok(_) => self.show_info(format!("Updated to r{rev_num}")),
-                    Err(e) => self.show_error(e),
-                }
-                self.refresh_status();
-            }
+        let Some(number) = self.selected_revision_number() else {
+            return;
+        };
+        if self.is_busy() {
+            return;
         }
+        info!("Updating working copy to revision {number}");
+        self.start_action(&format!("Updating to r{number}"), move |svn| {
+            let result = svn.update(&number);
+            Box::new(move |app| {
+                match result {
+                    Ok(output) if svn::has_conflicts(&output) => {
+                        app.show_error(format!("Updated to r{number}, with conflicts to resolve"));
+                    }
+                    Ok(_) => app.show_info(format!("Updated to r{number}")),
+                    Err(e) => app.show_error(e),
+                }
+                app.refresh_status();
+            })
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::SvnRevision;
 
     #[test]
     fn test_increase_revision_log_limit_by_batch_size() {

@@ -3,17 +3,52 @@
 
 use super::App;
 use super::ignore::matches_ignore_pattern;
+use crate::jobs::Slot;
 use crate::svn;
 use crate::types::{ActiveWindow, FileTreeNode, SvnFile};
 use log::{debug, info, warn};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 impl App {
     pub fn refresh_status(&mut self) {
-        self.reload_file_list();
-        self.update_shown_diff();
+        self.load_status(false);
+    }
+
+    /// Run `svn status` in the background and update the tree. With `quiet`,
+    /// nothing is shown while it runs or if it fails.
+    pub(super) fn load_status(&mut self, quiet: bool) {
+        debug!("Refreshing SVN status");
+        let label = if quiet { "" } else { "Loading files" };
+        self.jobs.start(Slot::Status, label, &self.svn, move |svn| {
+            let result = svn.status().and_then(|status| Ok((status, svn.info()?)));
+            Box::new(move |app| {
+                app.status_loaded_at = Instant::now();
+                match result {
+                    Ok((status, info)) => app.show_status(&status, &info),
+                    Err(e) if !quiet => app.show_error(e),
+                    Err(_) => {}
+                }
+            })
+        });
+    }
+
+    fn show_status(&mut self, status: &str, info: &str) {
+        self.file_list = svn::parse_status(status);
+        self.hide_ignored_files();
+        info!("SVN status: {} changed file(s)", self.file_list.len());
+        self.set_working_copy_info(info);
+
+        if self.selection_restored {
+            // Forget marks on files that were committed or reverted elsewhere.
+            let known: HashSet<&str> = self.file_list.iter().map(|f| f.path.as_str()).collect();
+            self.selected_files.retain(|p| known.contains(p.as_str()));
+        } else {
+            self.selection_restored = true;
+            self.load_selection();
+        }
 
         if !self.visible_items.is_empty() && self.file_list_state.selected().is_none() {
             // Select the first file entry (skip directory rows at the top).
@@ -21,40 +56,47 @@ impl App {
                 .visible_items
                 .iter()
                 .position(|n| matches!(n, FileTreeNode::File { .. }));
-            if let Some(idx) = first_file {
-                self.file_list_state.select(Some(idx));
+            self.file_list_state.select(Some(first_file.unwrap_or(0)));
+            // Don't take over the diff if the user is already elsewhere.
+            if self.active_window == ActiveWindow::ChangedFiles {
                 self.refresh_diff();
-            } else {
-                self.file_list_state.select(Some(0));
             }
         }
-
-        self.refresh_working_copy_revision();
+        self.update_shown_diff();
     }
 
-    /// Run `svn status` and rebuild the tree, without touching the diff.
-    pub(super) fn reload_file_list(&mut self) {
-        debug!("Refreshing SVN status");
-        let result = self.svn.status();
-        let output = self.or_show_error(result).unwrap_or_default();
-
-        let patterns = self.ignore_patterns.clone();
-        self.file_list = svn::parse_status(&output)
-            .into_iter()
-            .filter(|f| !patterns.iter().any(|p| matches_ignore_pattern(&f.path, p)))
-            .collect();
-
-        info!("SVN status: {} changed file(s)", self.file_list.len());
-
+    /// Drop files that match an ignore pattern, and rebuild the tree.
+    pub(super) fn hide_ignored_files(&mut self) {
+        let patterns = &self.ignore_patterns;
+        self.file_list
+            .retain(|f| !patterns.iter().any(|p| matches_ignore_pattern(&f.path, p)));
         self.rebuild_visible_items();
     }
 
+    /// The path under the cursor. Folders end with a slash.
+    pub(super) fn path_under_cursor(&self) -> Option<&str> {
+        match self.visible_items.get(self.file_list_state.selected()?)? {
+            FileTreeNode::Dir { path, .. } | FileTreeNode::File { path, .. } => Some(path),
+        }
+    }
+
     /// Rebuild `visible_items` from `file_list` while honouring `collapsed_dirs`.
-    /// The current selection index is clamped so it stays in-bounds.
+    /// The cursor stays on the same file, or in the same place if that is gone.
     pub(super) fn rebuild_visible_items(&mut self) {
+        let path = self.path_under_cursor().map(str::to_string);
         let mut result = Vec::new();
         Self::build_tree_for_prefix("", 0, &self.file_list, &self.collapsed_dirs, &mut result);
         self.visible_items = result;
+
+        let same_path = |node: &FileTreeNode| match node {
+            FileTreeNode::Dir { path: p, .. } | FileTreeNode::File { path: p, .. } => {
+                Some(p) == path.as_ref()
+            }
+        };
+        if let Some(i) = self.visible_items.iter().position(same_path) {
+            self.file_list_state.select(Some(i));
+            return;
+        }
 
         // Keep the selection in-bounds after a rebuild.
         let len = self.visible_items.len();
@@ -283,6 +325,9 @@ impl App {
     /// If no files are marked, adds all unversioned files in the file list.
     /// Refreshes the status afterwards.
     pub fn svn_add_marked(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         let status_map: std::collections::HashMap<&str, &str> = self
             .file_list
             .iter()
@@ -309,12 +354,16 @@ impl App {
         }
 
         info!("Running svn add for {} file(s)", candidates.len());
-        match self.svn.add(&candidates) {
-            Ok(_) => self.show_info(format!("Added {} item(s)", candidates.len())),
-            Err(e) => self.show_error(e),
-        }
-
-        self.refresh_status();
+        self.start_action("Adding", move |svn| {
+            let result = svn.add(&candidates);
+            Box::new(move |app| {
+                match result {
+                    Ok(_) => app.show_info(format!("Added {} item(s)", candidates.len())),
+                    Err(e) => app.show_error(e),
+                }
+                app.refresh_status();
+            })
+        });
     }
 
     /// Run `svn delete` on the marked files/folders.
@@ -355,6 +404,27 @@ impl App {
         self.active_window = ActiveWindow::ConfirmDelete;
     }
 
+    /// Mark all files, or unmark them if all are marked already.
+    pub fn toggle_all_marks(&mut self) {
+        let all: HashSet<String> = self.file_list.iter().map(|f| f.path.clone()).collect();
+        self.selected_files = if self.selected_files == all {
+            HashSet::new()
+        } else {
+            all
+        };
+        self.save_selection();
+    }
+
+    /// Fold a folder, or go to the diff of a file.
+    pub fn open_selected_file(&mut self) {
+        let selected = self.file_list_state.selected();
+        match selected.and_then(|i| self.visible_items.get(i)) {
+            Some(FileTreeNode::Dir { .. }) => self.toggle_folder(),
+            Some(FileTreeNode::File { .. }) => self.focus(ActiveWindow::Diff),
+            None => {}
+        }
+    }
+
     /// Prepare `svn revert` for the currently highlighted item.
     /// Ignores any marked selection and always operates on the current item.
     /// Transitions to the ConfirmRevert window so the user can confirm.
@@ -382,6 +452,19 @@ impl App {
             return;
         }
 
+        // SVN can't revert what it doesn't know. Discarding only such files
+        // means deleting them, which can be undone.
+        let is_unversioned = |path: &String| {
+            let file = self.file_list.iter().find(|f| f.path == *path);
+            file.is_some_and(|f| f.status == "?")
+        };
+        if targets.iter().all(is_unversioned) {
+            self.delete_targets = targets;
+            self.active_window = ActiveWindow::ConfirmDelete;
+            return;
+        }
+        let targets: Vec<String> = targets.into_iter().filter(|t| !is_unversioned(t)).collect();
+
         self.revert_targets = targets;
         self.active_window = ActiveWindow::ConfirmRevert;
     }
@@ -390,21 +473,22 @@ impl App {
     /// Runs `svn revert --depth infinity` on the pending targets.
     pub fn confirm_revert(&mut self) {
         let targets: Vec<String> = std::mem::take(&mut self.revert_targets);
-        if targets.is_empty() {
-            self.active_window = ActiveWindow::ChangedFiles;
+        self.active_window = ActiveWindow::ChangedFiles;
+        if targets.is_empty() || self.is_busy() {
             return;
         }
 
         info!("Running svn revert for {} item(s)", targets.len());
-        match self.svn.revert(&targets) {
-            Ok(_) => self.show_info(format!("Reverted {} item(s)", targets.len())),
-            Err(e) => self.show_error(e),
-        }
-
-        self.selected_files.clear();
-        self.save_selection();
-        self.active_window = ActiveWindow::ChangedFiles;
-        self.refresh_status();
+        self.start_action("Reverting", move |svn| {
+            let result = svn.revert(&targets);
+            Box::new(move |app| {
+                match result {
+                    Ok(_) => app.show_info(format!("Reverted {} item(s)", targets.len())),
+                    Err(e) => app.show_error(e),
+                }
+                app.refresh_status();
+            })
+        });
     }
 }
 

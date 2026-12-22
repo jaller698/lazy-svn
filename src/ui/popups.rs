@@ -4,12 +4,13 @@ use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
 use crate::app::App;
-use crate::types::{CommitField, KEYBINDINGS};
+use crate::keys::help_sections;
+use crate::types::CommitField;
 
 /// How many paths a confirmation popup lists before it says "and N more".
 const MAX_LISTED_PATHS: usize = 8;
@@ -47,7 +48,10 @@ fn hint_style() -> Style {
 }
 
 fn confirm_hint() -> Line<'static> {
-    Line::from(Span::styled("[y] confirm  [n / Esc] cancel", hint_style()))
+    Line::from(Span::styled(
+        "[y / Enter] confirm  [n / Esc] cancel",
+        hint_style(),
+    ))
 }
 
 pub fn confirm_delete(f: &mut Frame, app: &App) {
@@ -63,8 +67,8 @@ pub fn confirm_delete(f: &mut Frame, app: &App) {
 pub fn confirm_revert(f: &mut Frame, app: &App) {
     confirm_paths(
         f,
-        " Confirm Revert ",
-        "revert",
+        " Confirm Discard ",
+        "discard the changes in",
         &app.revert_targets,
         Color::Yellow,
     );
@@ -140,7 +144,7 @@ pub fn confirm_revert_hunk(f: &mut Frame, app: &App) {
 
     let mut lines = vec![
         Line::from(Span::styled(
-            format!("Revert this hunk in {}?", target.path),
+            format!("Discard this hunk in {}?", target.path),
             Style::default().fg(Color::Yellow),
         )),
         // Above the hunk, so that long lines can't push it out of view.
@@ -156,7 +160,7 @@ pub fn confirm_revert_hunk(f: &mut Frame, app: &App) {
     }
 
     let popup = Paragraph::new(lines)
-        .block(popup_block(" Confirm Revert Hunk ", Color::Yellow))
+        .block(popup_block(" Confirm Discard Hunk ", Color::Yellow))
         .wrap(Wrap { trim: false });
     f.render_widget(popup, area);
 }
@@ -316,28 +320,45 @@ pub fn commit(f: &mut Frame, app: &App) {
     f.render_widget(popup, area);
 }
 
-pub fn help(f: &mut Frame) {
-    // Two borders, the heading and the blank line below it.
-    let height = KEYBINDINGS.len() as u16 + 4;
-    let percent = (height * 100)
-        .div_ceil(f.area().height.max(1))
-        .clamp(60, 100);
-    let area = centered_rect(80, percent, f.area());
-    let lines: Vec<Line> = std::iter::once(Line::from(" Keybindings - press ? to close"))
-        .chain(std::iter::once(Line::from("")))
-        .chain(
-            KEYBINDINGS
-                .iter()
-                .map(|kb| Line::from(format!("  {:6}  {}", kb.key, kb.description))),
-        )
-        .collect();
-    let help_text = Text::from(lines);
-    let popup = Paragraph::new(help_text).block(
-        Block::default()
-            .title(" Help ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow)),
-    );
+/// All keys, starting with those of the panel in focus.
+pub fn help(f: &mut Frame, app: &mut App) {
+    let sections = help_sections(&app.focused_panel());
+    let keys_width = sections
+        .iter()
+        .flat_map(|(_, bindings)| bindings.iter())
+        .map(|b| b.keys_label().chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+    for (name, bindings) in sections {
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        let style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+        lines.push(Line::styled(format!(" {name}"), style));
+        for binding in bindings {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:keys_width$}  ", binding.keys_label()),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::raw(binding.description),
+            ]));
+        }
+    }
+
+    let area = centered_rect(80, 90, f.area());
+    let visible = area.height.saturating_sub(2) as usize;
+    app.help_scroll = app.help_scroll.min(lines.len().saturating_sub(visible));
+    let lines: Vec<Line> = lines.into_iter().skip(app.help_scroll).collect();
     f.render_widget(Clear, area);
-    f.render_widget(popup, area);
+    f.render_widget(
+        Paragraph::new(lines).block(popup_block(
+            " Keys (j/k: scroll | Esc: close) ",
+            Color::Yellow,
+        )),
+        area,
+    );
 }

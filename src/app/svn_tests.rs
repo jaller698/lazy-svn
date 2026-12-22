@@ -80,14 +80,24 @@ impl Sandbox {
     }
 
     fn open(&self) -> App {
-        let svn = Svn { dir: self.path("") };
-        App::open(svn, Paths::in_home(self.root.path().join("home")))
+        let svn = Svn::new(self.path(""));
+        let mut app = App::open(svn, Paths::in_home(self.root.path().join("home")));
+        app.settle();
+        app
     }
 
     fn delete(&self, app: &mut App, targets: &[&str]) {
         app.delete_targets = targets.iter().map(|t| t.to_string()).collect();
         app.confirm_delete();
+        app.settle();
     }
+}
+
+/// Commit and wait for it. Returns whether it worked.
+fn commit(app: &mut App) -> bool {
+    app.do_commit();
+    app.settle();
+    !app.notice.as_ref().is_some_and(|n| n.is_error)
 }
 
 fn error(app: &App) -> &str {
@@ -113,6 +123,7 @@ fn undo_restores_uncommitted_changes() {
     sandbox.delete(&mut app, &["a.txt"]);
     assert!(!sandbox.path("a.txt").exists());
     app.undo_last_delete();
+    app.settle();
     assert_no_error(&app);
     assert_eq!(sandbox.read("a.txt"), "edited\n");
     assert_eq!(sandbox.status(), ["M       a.txt"]);
@@ -127,6 +138,7 @@ fn undo_restores_an_unversioned_folder() {
     sandbox.delete(&mut app, &["new"]);
     assert!(!sandbox.path("new").exists());
     app.undo_last_delete();
+    app.settle();
     assert_no_error(&app);
     assert_eq!(sandbox.read("new/deep/c.txt"), "precious\n");
     assert_eq!(sandbox.status(), ["?       new"]);
@@ -143,6 +155,7 @@ fn undo_restores_added_files_as_added() {
     let mut app = sandbox.open();
     sandbox.delete(&mut app, &["new"]);
     app.undo_last_delete();
+    app.settle();
     assert_no_error(&app);
     assert_eq!(sandbox.read("new/c.txt"), "c\n");
     assert_eq!(sandbox.status(), before);
@@ -157,6 +170,7 @@ fn undo_restores_everything_inside_a_versioned_folder() {
     let mut app = sandbox.open();
     sandbox.delete(&mut app, &["dir"]);
     app.undo_last_delete();
+    app.settle();
     assert_no_error(&app);
     assert_eq!(sandbox.read("dir/b.txt"), "edited\n");
     assert_eq!(sandbox.read("dir/loose.txt"), "loose\n");
@@ -170,11 +184,13 @@ fn undo_does_not_overwrite_a_file_created_since() {
     sandbox.delete(&mut app, &["n.txt"]);
     sandbox.write("n.txt", "new\n");
     app.undo_last_delete();
+    app.settle();
     assert!(error(&app).contains("n.txt exists again"));
     assert_eq!(sandbox.read("n.txt"), "new\n");
     // The backup is still there for a second try.
     fs::remove_file(sandbox.path("n.txt")).unwrap();
     app.undo_last_delete();
+    app.settle();
     assert_eq!(sandbox.read("n.txt"), "old\n");
 }
 
@@ -184,13 +200,15 @@ fn names_with_at_sign_can_be_added_committed_and_deleted() {
     sandbox.write("icon@2x.png", "png\n");
     let mut app = sandbox.open();
     app.commit_message = "add icon".into();
-    assert!(app.do_commit(), "{:?}", app.notice);
+    assert!(commit(&mut app), "{:?}", app.notice);
     assert!(sandbox.status().is_empty());
 
     sandbox.write("icon@2x.png", "changed\n");
     app.refresh_status();
+    app.settle();
     sandbox.delete(&mut app, &["icon@2x.png"]);
     app.undo_last_delete();
+    app.settle();
     assert_no_error(&app);
     assert_eq!(sandbox.read("icon@2x.png"), "changed\n");
 }
@@ -203,7 +221,7 @@ fn commit_adds_unversioned_and_removes_missing_files() {
     let mut app = sandbox.open();
     app.active_window = ActiveWindow::Commit;
     app.commit_message = "both".into();
-    assert!(app.do_commit(), "{:?}", app.notice);
+    assert!(commit(&mut app), "{:?}", app.notice);
     assert_eq!(app.active_window, ActiveWindow::ChangedFiles);
     let files = sandbox.svn(&["list", &sandbox.url("trunk")]);
     assert_eq!(files, "dir/\nn.txt\n");
@@ -223,14 +241,13 @@ fn failed_commit_shows_the_reason_and_keeps_the_message() {
     app.active_window = ActiveWindow::Commit;
     app.commit_message = "msg".into();
 
-    assert!(!app.do_commit());
+    assert!(!commit(&mut app));
     assert!(error(&app).contains("ticket number missing"));
-    assert_eq!(app.active_window, ActiveWindow::Commit);
     assert_eq!(app.commit_message, "msg");
 
     // The first try already added the file. That must not break the second.
     fs::remove_file(&hook).unwrap();
-    assert!(app.do_commit(), "{:?}", app.notice);
+    assert!(commit(&mut app), "{:?}", app.notice);
 }
 
 #[test]
@@ -248,7 +265,7 @@ fn opens_with_the_diff_of_the_selected_file() {
     let sandbox = Sandbox::new();
     sandbox.write("a.txt", "edited\n");
     let app = sandbox.open();
-    assert_eq!(app.current_diff_file.as_deref(), Some("a.txt"));
+    assert_eq!(app.current_diff_file(), Some("a.txt"));
 }
 
 #[test]
@@ -257,17 +274,16 @@ fn diff_is_cleared_when_its_file_is_committed() {
     sandbox.write("a.txt", "edited\n");
     let mut app = sandbox.open();
     app.commit_message = "msg".into();
-    assert!(app.do_commit(), "{:?}", app.notice);
+    assert!(commit(&mut app), "{:?}", app.notice);
     assert!(app.current_diff.is_empty());
 }
 
 #[test]
 fn outside_a_working_copy_the_error_is_shown() {
     let dir = tempfile::tempdir().unwrap();
-    let svn = Svn {
-        dir: dir.path().to_path_buf(),
-    };
-    let app = App::open(svn, Paths::in_home(dir.path().join("home")));
+    let svn = Svn::new(dir.path().to_path_buf());
+    let mut app = App::open(svn, Paths::in_home(dir.path().join("home")));
+    app.settle();
     assert!(error(&app).contains("not a working copy"));
 }
 
@@ -295,6 +311,7 @@ fn reverts_only_the_current_hunk() {
     app.revert_current_hunk();
     assert_eq!(app.active_window, ActiveWindow::ConfirmRevertHunk);
     app.confirm_revert_hunk();
+    app.settle();
     assert_no_error(&app);
     assert_eq!(
         sandbox.read("a.txt"),
@@ -303,6 +320,7 @@ fn reverts_only_the_current_hunk() {
 
     app.revert_current_hunk();
     app.confirm_revert_hunk();
+    app.settle();
     assert_no_error(&app);
     assert_eq!(sandbox.read("a.txt"), original);
     assert!(sandbox.status().is_empty());
@@ -314,19 +332,13 @@ fn hunk_revert_refuses_a_file_that_changed_meanwhile() {
     let (sandbox, _) = sandbox_with_two_hunks();
     let mut app = sandbox.open();
 
-    // Changed after the diff was shown.
-    sandbox.write("a.txt", "new\n");
-    app.revert_current_hunk();
-    assert!(error(&app).contains("has changed"));
-    assert!(app.hunk_target.is_none());
-
-    // Changed while the popup was open.
     app.revert_current_hunk();
     assert!(app.hunk_target.is_some());
-    sandbox.write("a.txt", "newer\n");
+    sandbox.write("a.txt", "new\n");
     app.confirm_revert_hunk();
+    app.settle();
     assert!(error(&app).contains("does not match"));
-    assert_eq!(sandbox.read("a.txt"), "newer\n");
+    assert_eq!(sandbox.read("a.txt"), "new\n");
 }
 
 #[test]
@@ -338,6 +350,7 @@ fn hunk_revert_keeps_other_encodings_and_line_endings() {
     let mut app = sandbox.open();
     app.revert_current_hunk();
     app.confirm_revert_hunk();
+    app.settle();
     assert_no_error(&app);
     let content = fs::read(sandbox.path("a.txt")).unwrap();
     assert_eq!(content, b"bl\xe5\r\ngr\xf8n\r\n");
@@ -359,6 +372,7 @@ fn switch(app: &mut App, name: &str) {
     app.branch_list_state.select(Some(i.unwrap()));
     app.switch_to_selected_branch();
     app.confirm_switch();
+    app.settle();
 }
 
 #[test]
@@ -388,10 +402,9 @@ fn switching_from_a_subfolder_switches_the_whole_working_copy() {
     let sandbox = Sandbox::new();
     let feat = sandbox.url("branches/feat");
     sandbox.svn(&["copy", "-m", "branch", &sandbox.url("trunk"), &feat]);
-    let svn = Svn {
-        dir: sandbox.path("dir"),
-    };
+    let svn = Svn::new(sandbox.path("dir"));
     let mut app = App::open(svn, Paths::in_home(sandbox.root.path().join("home")));
+    app.settle();
     switch(&mut app, "feat");
     assert_no_error(&app);
     let url = sandbox.svn(&["info", "--show-item", "url"]);
@@ -410,4 +423,77 @@ fn switching_with_a_conflict_says_so() {
     switch(&mut app, "feat");
     assert!(error(&app).contains("with conflicts"));
     assert_eq!(current_branch(&app), "feat");
+}
+
+#[test]
+fn test_discarding_an_unversioned_file_can_be_undone() {
+    let sandbox = Sandbox::new();
+    sandbox.write("new.txt", "new\n");
+    let mut app = sandbox.open();
+    app.svn_revert_marked();
+    assert_eq!(app.active_window, ActiveWindow::ConfirmDelete);
+    app.confirm_delete();
+    app.settle();
+    assert!(!sandbox.path("new.txt").exists());
+    app.undo_last_delete();
+    app.settle();
+    assert_no_error(&app);
+    assert_eq!(sandbox.read("new.txt"), "new\n");
+}
+
+#[test]
+fn test_auto_refresh_keeps_the_place_and_announces_new_revisions() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "changed\n");
+    let mut app = sandbox.open();
+    app.revision_list_state.select(Some(1));
+    let selected = app.revision_list[1].revision.clone();
+
+    sandbox.write("0.txt", "sorts before a.txt\n");
+    let url = sandbox.url("branches/other");
+    sandbox.svn(&["mkdir", "-m", "from a colleague", &url]);
+    // The log covers the current folder only, so commit something there too.
+    let url = sandbox.url("trunk/folder");
+    sandbox.svn(&["mkdir", "-m", "their folder", &url]);
+    app.load_status(true);
+    app.load_log(true);
+    app.settle();
+
+    assert_eq!(app.path_under_cursor(), Some("a.txt"));
+    assert_eq!(app.current_diff_file(), Some("a.txt"));
+    let row = app.revision_list_state.selected().unwrap();
+    assert_eq!(app.revision_list[row].revision, selected);
+    assert!(app.newer_revisions() > 0);
+    let notice = &app.notice.as_ref().unwrap().text;
+    assert!(notice.contains("their folder"), "{notice}");
+}
+
+#[test]
+fn test_failed_background_refresh_keeps_the_lists() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "changed\n");
+    let mut app = sandbox.open();
+    let repo = sandbox.root.path().join("repo");
+    fs::rename(&repo, sandbox.root.path().join("offline")).unwrap();
+    app.load_log(true);
+    app.settle();
+    assert_no_error(&app);
+    assert!(!app.revision_list.is_empty());
+    let failed = &app.svn.command_log().latest(1)[0];
+    assert!(failed.text.starts_with("svn log") && failed.error.is_some());
+}
+
+#[test]
+fn test_moving_on_replaces_the_diff_that_is_loading() {
+    let sandbox = Sandbox::new();
+    sandbox.write("a.txt", "changed a\n");
+    sandbox.write("dir/b.txt", "changed b\n");
+    let mut app = sandbox.open();
+    for _ in 0..4 {
+        app.next_file();
+    }
+    app.settle();
+    let shown = app.current_diff_file().map(str::to_string);
+    assert_eq!(shown.as_deref(), app.path_under_cursor());
+    assert_no_error(&app);
 }

@@ -181,7 +181,7 @@ impl App {
         self.save_selection();
         self.load_ignore_patterns();
         self.active_window = ActiveWindow::ChangedFiles;
-        self.refresh_status();
+        self.hide_ignored_files();
     }
 }
 

@@ -1,6 +1,8 @@
 //! Opening the current diff in the Neovim instance that hosts lazySVN.
 
-use super::App;
+use super::{App, DiffSource};
+use crate::jobs::Slot;
+use crate::svn::Svn;
 use log::{error, info};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,71 +46,80 @@ fn temp_diff_file_path(hint: &str, side: &str) -> PathBuf {
     std::env::temp_dir().join(format!("lazysvn-{}-{}-{}.tmp", sanitized, side, millis))
 }
 
+fn write_temp_diff_file(hint: &str, side: &str, content: &str) -> Result<PathBuf, String> {
+    let path = temp_diff_file_path(hint, side);
+    fs::write(&path, content).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Both versions of the file, and a title for the diff.
+fn diff_sides(svn: &Svn, source: &DiffSource, status: &str) -> Option<(String, String, String)> {
+    let cat = |path: &str, revision: &str| svn.cat(path, revision).unwrap_or_default();
+    match source {
+        DiffSource::File(path) => {
+            let old = match status {
+                "A" | "?" => String::new(),
+                _ => cat(path, "BASE"),
+            };
+            let new = match status {
+                "D" => String::new(),
+                _ => fs::read(svn.dir.join(path))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .unwrap_or_default(),
+            };
+            Some((old, new, format!("{path} (working copy)")))
+        }
+        DiffSource::RevisionFile {
+            revision,
+            path,
+            status,
+        } => {
+            let before = revision.parse::<u64>().ok()?.saturating_sub(1).to_string();
+            let old = if status.starts_with('A') {
+                String::new()
+            } else {
+                cat(path, &before)
+            };
+            let new = if status.starts_with('D') {
+                String::new()
+            } else {
+                cat(path, revision)
+            };
+            Some((old, new, format!("{path} (r{before} ↔ r{revision})")))
+        }
+        DiffSource::Nothing | DiffSource::Revision(_) => None,
+    }
+}
+
+/// Show the diff in the Neovim instance at `server`.
+fn open_in_nvim(
+    svn: &Svn,
+    server: &str,
+    path: &str,
+    source: &DiffSource,
+    status: &str,
+) -> Result<(), String> {
+    let (old, new, title) = diff_sides(svn, source, status).ok_or("There is no diff to open")?;
+    let left = write_temp_diff_file(path, "left", &old)?;
+    let right = write_temp_diff_file(path, "right", &new)?;
+    let output = Command::new("nvim")
+        .arg("--server")
+        .arg(server)
+        .arg("--remote-expr")
+        .arg(build_nvim_open_diff_expr(&left, &right, &title))
+        .output()
+        .map_err(|e| format!("Could not run nvim: {e}"))?;
+    if output.status.success() {
+        info!("Opened diff in Neovim for '{title}'");
+        Ok(())
+    } else {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        error!("Neovim could not open '{title}': {message}");
+        Err(format!("Neovim could not open the diff: {message}"))
+    }
+}
+
 impl App {
-    fn write_temp_diff_file(hint: &str, side: &str, content: &str) -> Option<PathBuf> {
-        let path = temp_diff_file_path(hint, side);
-        if let Err(e) = fs::write(&path, content) {
-            error!(
-                "Failed to write temporary diff file {}: {e}",
-                path.display()
-            );
-            return None;
-        }
-        Some(path)
-    }
-
-    fn working_copy_diff_contents(&self, path: &str) -> (String, String, String) {
-        let status = self
-            .file_list
-            .iter()
-            .find(|entry| entry.path == path)
-            .map(|entry| entry.status.as_str())
-            .unwrap_or("");
-
-        let left = if status == "A" || status == "?" {
-            String::new()
-        } else {
-            self.svn.cat(path, "BASE").unwrap_or_default()
-        };
-
-        let right = if status == "D" {
-            String::new()
-        } else {
-            fs::read(self.svn.dir.join(path))
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default()
-        };
-
-        (left, right, format!("{} (working copy)", path))
-    }
-
-    fn revision_file_diff_contents(&self) -> Option<(String, String, String, String)> {
-        let rev_idx = self.revision_list_state.selected()?;
-        let file_idx = self.revision_file_list_state.selected()?;
-        let revision = self.revision_list.get(rev_idx)?;
-        let file = self.revision_files.get(file_idx)?;
-        let rev_num = Self::revision_number(&revision.revision);
-        if !rev_num.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let rev_number = rev_num.parse::<u64>().ok()?;
-        let prev_rev = rev_number.saturating_sub(1).to_string();
-
-        let left = if file.status.starts_with('A') || rev_number == 0 {
-            String::new()
-        } else {
-            self.svn.cat(&file.path, &prev_rev).unwrap_or_default()
-        };
-        let right = if file.status.starts_with('D') {
-            String::new()
-        } else {
-            self.svn.cat(&file.path, rev_num).unwrap_or_default()
-        };
-        let title = format!("{} (r{} ↔ r{})", file.path, prev_rev, rev_num);
-
-        Some((left, right, title, file.path.clone()))
-    }
-
     pub fn open_current_diff_in_nvim(&mut self) {
         let Some(server) = nvim_server_address() else {
             self.show_error(
@@ -116,45 +127,27 @@ impl App {
             );
             return;
         };
-
-        let (left, right, title, hint) = if let Some(path) = self.current_diff_file.as_deref() {
-            let (left, right, title) = self.working_copy_diff_contents(path);
-            (left, right, title, path.to_string())
-        } else if let Some((left, right, title, hint)) = self.revision_file_diff_contents() {
-            (left, right, title, hint)
-        } else {
+        let source = self.diff_source.clone();
+        let (DiffSource::File(path) | DiffSource::RevisionFile { path, .. }) = &source else {
             self.show_error("Select a single file first");
             return;
         };
-
-        let Some(left_path) = Self::write_temp_diff_file(&hint, "left", &left) else {
-            return;
-        };
-        let Some(right_path) = Self::write_temp_diff_file(&hint, "right", &right) else {
-            return;
-        };
-
-        let expr = build_nvim_open_diff_expr(&left_path, &right_path, &title);
-        match Command::new("nvim")
-            .arg("--server")
-            .arg(&server)
-            .arg("--remote-expr")
-            .arg(&expr)
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                info!("Opened diff in Neovim for '{}'", title);
-            }
-            Ok(output) => {
-                let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                error!("Neovim could not open '{title}': {message}");
-                self.show_error(format!("Neovim could not open the diff: {message}"));
-            }
-            Err(e) => {
-                error!("Failed to run nvim for '{title}': {e}");
-                self.show_error(format!("Could not run nvim: {e}"));
-            }
-        }
+        let path = path.clone();
+        let status = self
+            .file_list
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.status.clone())
+            .unwrap_or_default();
+        let label = "Opening in Neovim";
+        self.jobs.start(Slot::Neovim, label, &self.svn, move |svn| {
+            let result = open_in_nvim(svn, &server, &path, &source, &status);
+            Box::new(move |app| {
+                if let Err(e) = result {
+                    app.show_error(e);
+                }
+            })
+        });
     }
 }
 
