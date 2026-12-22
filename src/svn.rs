@@ -1,153 +1,193 @@
 //! Every `svn` command lazySVN runs, and the parsers for their output.
 //!
-//! Nothing here touches `App`. The command functions return the raw process
-//! result so that each caller decides how to report a failure.
+//! Nothing here touches `App`.
 
 use crate::types::{SvnFile, SvnRevision, SvnRevisionFile};
-use log::debug;
+use log::{debug, error};
 use std::ffi::OsStr;
-use std::io;
-use std::process::{Command, Output};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 const LOG_SEPARATOR: &str =
     "------------------------------------------------------------------------";
 
-fn run<I, S>(args: I) -> io::Result<Output>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    Command::new("svn").args(args).output()
+/// Runs `svn` in one working copy.
+///
+/// Every command returns its standard output, or on failure a message to show
+/// the user. Failures are logged here, so callers don't have to.
+#[derive(Clone)]
+pub struct Svn {
+    /// The directory that `svn status` paths are relative to.
+    pub dir: PathBuf,
 }
 
-/// Run a subcommand with fixed `args` on a list of paths.
-fn run_on<S: AsRef<OsStr>>(args: &[&str], paths: &[S]) -> io::Result<Output> {
-    Command::new("svn").args(args).args(paths).output()
-}
+pub type SvnResult = Result<String, String>;
 
-pub fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-pub fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-// ── Commands ────────────────────────────────────────────────────────────────
-
-pub fn status() -> io::Result<Output> {
-    run(["status"])
-}
-
-pub fn info() -> io::Result<Output> {
-    run(["info"])
-}
-
-/// The URL of the working copy, or `None` if `svn info` fails.
-pub fn working_copy_url() -> Option<String> {
-    run(["info", "--show-item", "url"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| stdout(&o).trim().to_string())
-}
-
-/// The newest `limit` revisions. Starts at HEAD so that revisions on the
-/// server that are newer than the working copy are included.
-pub fn log(limit: usize) -> io::Result<Output> {
-    run(["log", "-r", "HEAD:1", "--limit", &limit.to_string()])
-}
-
-pub fn list(url: &str) -> io::Result<Output> {
-    run(["list", url])
-}
-
-/// The working-copy changes in one file.
-pub fn diff_file(path: &str) -> io::Result<Output> {
-    run(["diff", path])
-}
-
-/// The changes made in `revision`, optionally limited to one path or URL.
-pub fn diff_revision(revision: &str, target: Option<&str>) -> io::Result<Output> {
-    run(["diff", "-c", revision].into_iter().chain(target))
-}
-
-/// The list of files changed in `revision`.
-pub fn diff_summary(revision: &str, target: Option<&str>) -> io::Result<Output> {
-    run(["diff", "--summarize", "-c", revision]
-        .into_iter()
-        .chain(target))
-}
-
-pub fn cat(target: &str, revision: &str) -> io::Result<Output> {
-    run(["cat", "-r", revision, target])
-}
-
-pub fn update(revision: &str) -> io::Result<Output> {
-    run(["update", "-r", revision])
-}
-
-pub fn add<S: AsRef<OsStr>>(paths: &[S]) -> io::Result<Output> {
-    run_on(&["add"], paths)
-}
-
-pub fn delete<S: AsRef<OsStr>>(paths: &[S]) -> io::Result<Output> {
-    run_on(&["delete"], paths)
-}
-
-/// Delete `paths` even if they are modified or unversioned.
-pub fn delete_force<S: AsRef<OsStr>>(paths: &[S]) -> io::Result<Output> {
-    run_on(&["delete", "--force"], paths)
-}
-
-pub fn revert<S: AsRef<OsStr>>(paths: &[S]) -> io::Result<Output> {
-    run_on(&["revert", "--depth", "infinity"], paths)
-}
-
-/// Commit `paths`. An empty `username` or `password` is left out.
-pub fn commit(
-    message: &str,
-    username: &str,
-    password: &str,
-    paths: &[String],
-) -> io::Result<Output> {
-    let mut cmd = Command::new("svn");
-    cmd.arg("commit").arg("-m").arg(message);
-    if !username.is_empty() {
-        cmd.arg("--username").arg(username);
-    }
-    if !password.is_empty() {
-        cmd.arg("--password").arg(password);
-    }
-    cmd.args(paths);
-
-    // print the full command with arguments (except password) for debugging purposes
-    let debug_cmd = cmd
-        .get_args()
-        .map(|arg| {
-            if arg == "--password" {
-                "--password <redacted>".into()
-            } else {
-                arg.to_owned()
+impl Svn {
+    fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Vec<u8>, String> {
+        let name = args
+            .first()
+            .map(|a| a.as_ref().to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let result = Command::new("svn")
+            .args(args)
+            .current_dir(&self.dir)
+            .stdin(Stdio::null())
+            .output();
+        match result {
+            Ok(output) if output.status.success() => Ok(output.stdout),
+            Ok(output) => {
+                let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                error!("svn {name} failed: {message}");
+                if message.is_empty() {
+                    Err(format!("svn {name} failed ({})", output.status))
+                } else {
+                    Err(message)
+                }
             }
-        })
-        .collect::<Vec<_>>();
-    debug!("svn commit command: {:?}", debug_cmd);
+            Err(e) => {
+                error!("Failed to run svn {name}: {e}");
+                Err(format!("Could not run svn: {e}"))
+            }
+        }
+    }
 
-    cmd.output()
+    fn text<S: AsRef<OsStr>>(&self, args: &[S]) -> SvnResult {
+        self.run(args)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Run a subcommand with fixed `args` on a list of paths.
+    fn on_paths<S: AsRef<str>>(&self, args: &[&str], paths: &[S]) -> SvnResult {
+        let mut all: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        all.extend(paths.iter().map(|p| peg(p.as_ref())));
+        self.text(&all)
+    }
+
+    pub fn status(&self) -> SvnResult {
+        self.text(&["status"])
+    }
+
+    pub fn info(&self) -> SvnResult {
+        self.text(&["info"])
+    }
+
+    /// The newest `limit` revisions. Starts at HEAD so that revisions on the
+    /// server that are newer than the working copy are included.
+    pub fn log(&self, limit: usize) -> SvnResult {
+        self.text(&["log", "-r", "HEAD:1", "--limit", &limit.to_string()])
+    }
+
+    pub fn list(&self, url: &str) -> SvnResult {
+        self.on_paths(&["list"], &[url])
+    }
+
+    /// The working-copy changes in one file.
+    pub fn diff_file(&self, path: &str) -> SvnResult {
+        self.on_paths(&["diff"], &[path])
+    }
+
+    /// The changes made in `revision`, optionally limited to one path or URL.
+    pub fn diff_revision(&self, revision: &str, target: Option<&str>) -> SvnResult {
+        self.on_paths(&["diff", "-c", revision], target.as_slice())
+    }
+
+    /// The list of files changed in `revision`.
+    pub fn diff_summary(&self, revision: &str, target: Option<&str>) -> SvnResult {
+        self.on_paths(&["diff", "--summarize", "-c", revision], target.as_slice())
+    }
+
+    pub fn cat(&self, target: &str, revision: &str) -> SvnResult {
+        self.on_paths(&["cat", "-r", revision], &[target])
+    }
+
+    /// Update to `revision`, leaving any conflicts for the user to resolve.
+    pub fn update(&self, revision: &str) -> SvnResult {
+        self.text(&["update", "--accept", "postpone", "-r", revision])
+    }
+
+    pub fn add<S: AsRef<str>>(&self, paths: &[S]) -> SvnResult {
+        self.on_paths(&["add"], paths)
+    }
+
+    /// Add exactly `paths`, without the contents of any folders among them.
+    pub fn add_shallow<S: AsRef<str>>(&self, paths: &[S]) -> SvnResult {
+        self.on_paths(&["add", "--depth", "empty"], paths)
+    }
+
+    pub fn delete<S: AsRef<str>>(&self, paths: &[S]) -> SvnResult {
+        self.on_paths(&["delete"], paths)
+    }
+
+    /// Delete `paths` even if they are modified or unversioned.
+    pub fn delete_force<S: AsRef<str>>(&self, paths: &[S]) -> SvnResult {
+        self.on_paths(&["delete", "--force"], paths)
+    }
+
+    pub fn revert<S: AsRef<str>>(&self, paths: &[S]) -> SvnResult {
+        self.on_paths(&["revert", "--depth", "infinity"], paths)
+    }
+
+    /// Commit `paths`. An empty `username` or `password` is left out.
+    pub fn commit(
+        &self,
+        message: &str,
+        username: &str,
+        password: &str,
+        paths: &[String],
+    ) -> SvnResult {
+        debug!("Committing {paths:?} as '{username}'");
+        let mut args = vec!["commit", "-m", message];
+        if !username.is_empty() {
+            args.extend(["--username", username]);
+        }
+        if !password.is_empty() {
+            args.extend(["--password", password]);
+        }
+        self.on_paths(&args, paths)
+    }
+}
+
+/// Protect a path or URL that contains `@`. SVN reads what follows the last
+/// `@` as a revision, so `icon@2x.png` has to be passed as `icon@2x.png@`.
+fn peg(target: &str) -> String {
+    if target.contains('@') {
+        format!("{target}@")
+    } else {
+        target.to_string()
+    }
+}
+
+/// Whether the output of `svn update` reports conflicts.
+pub fn has_conflicts(output: &str) -> bool {
+    output.contains("Summary of conflicts:")
 }
 
 // ── Parsers ─────────────────────────────────────────────────────────────────
 
 /// Parse `svn status`: a status character, then the path from column 9.
+///
+/// Changelist headers, conflict details and the closing summary are skipped.
 pub fn parse_status(output: &str) -> Vec<SvnFile> {
     output
         .lines()
-        .filter(|line| line.len() > 8)
+        .filter(|line| is_status_line(line))
         .map(|line| SvnFile {
             status: line[..1].to_string(),
             path: line[8..].to_string(),
         })
         .collect()
+}
+
+/// Whether the first eight columns hold what `svn help status` allows there.
+fn is_status_line(line: &str) -> bool {
+    const COLUMNS: [&str; 8] = [" ACDIMRX?!~", " MC", " L", " +", " SX", " KOTB", " C", " "];
+    line.len() > 8
+        && !line.starts_with("        ")
+        && COLUMNS
+            .iter()
+            .zip(line.bytes())
+            .all(|(allowed, b)| allowed.as_bytes().contains(&b))
 }
 
 /// Find the value of a `Key: value` line in `svn info` output.
@@ -217,6 +257,33 @@ mod tests {
         let files = parse_status("M       src/a b.rs\n?       new.txt\n\nshort\n");
         let got: Vec<_> = files.iter().map(|f| (&*f.status, &*f.path)).collect();
         assert_eq!(got, [("M", "src/a b.rs"), ("?", "new.txt")]);
+    }
+
+    #[test]
+    fn test_parse_status_skips_lines_that_are_not_files() {
+        let files = parse_status(concat!(
+            " M      props.txt\n",
+            "!     C moved.txt\n",
+            "      >   local file delete, incoming file edit upon update\n",
+            "D       old.txt\n",
+            "        > moved to new.txt\n",
+            "A  +    new.txt\n",
+            "\n--- Changelist 'mine':\n",
+            "M       a.txt\n",
+            "Summary of conflicts:\n",
+            "  Tree conflicts: 1\n",
+        ));
+        let paths: Vec<_> = files.iter().map(|f| &*f.path).collect();
+        assert_eq!(
+            paths,
+            ["props.txt", "moved.txt", "old.txt", "new.txt", "a.txt"]
+        );
+    }
+
+    #[test]
+    fn test_peg_protects_paths_with_at_sign() {
+        assert_eq!(peg("a.txt"), "a.txt");
+        assert_eq!(peg("icon@2x.png"), "icon@2x.png@");
     }
 
     #[test]

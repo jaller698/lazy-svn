@@ -20,10 +20,11 @@ use std::{error::Error, fs, io};
 
 use app::App;
 use input::{Flow, handle_key};
+use paths::Paths;
 use ui::ui;
 
 fn init_logger() -> Result<(), Box<dyn Error>> {
-    let log_dir = paths::data_dir();
+    let log_dir = Paths::from_env().data_dir();
     fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join("lazy-svn.log");
     let log_file = fs::OpenOptions::new()
@@ -42,11 +43,28 @@ fn init_logger() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Leave the terminal usable, with the message visible, if the app crashes.
+fn restore_terminal_on_panic() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("{info}");
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            io::stdout(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            crossterm::cursor::Show
+        );
+        default_hook(info);
+    }));
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     if let Err(e) = init_logger() {
         eprintln!("Warning: could not initialise logger: {e}");
     }
 
+    restore_terminal_on_panic();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;

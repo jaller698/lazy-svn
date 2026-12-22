@@ -236,7 +236,7 @@ pub fn commit(f: &mut Frame, app: &App) {
     popup_lines.push(pass_line);
     popup_lines.push(Line::from(""));
     popup_lines.push(Line::from(Span::styled(
-        "[Ctrl+Enter] commit  [Tab] next field  [Esc] cancel",
+        "[Ctrl+S] commit  [Tab] next field  [Esc] cancel",
         hint_style,
     )));
 
@@ -253,7 +253,12 @@ pub fn commit(f: &mut Frame, app: &App) {
 }
 
 pub fn help(f: &mut Frame) {
-    let area = centered_rect(60, 60, f.area());
+    // Two borders, the heading and the blank line below it.
+    let height = KEYBINDINGS.len() as u16 + 4;
+    let percent = (height * 100)
+        .div_ceil(f.area().height.max(1))
+        .clamp(60, 100);
+    let area = centered_rect(80, percent, f.area());
     let lines: Vec<Line> = std::iter::once(Line::from(" Keybindings - press ? to close"))
         .chain(std::iter::once(Line::from("")))
         .chain(

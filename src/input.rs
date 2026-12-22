@@ -17,6 +17,7 @@ pub enum Flow {
 }
 
 pub fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
+    app.notice = None;
     match app.active_window {
         ActiveWindow::Commit => commit_popup(app, key),
         ActiveWindow::ConfirmDelete => confirm_delete(app, key.code),
@@ -230,11 +231,16 @@ fn commit_popup(app: &mut App, key: KeyEvent) {
             app.commit_active_field = CommitField::Message;
             log::debug!("Commit cancelled");
         }
-        // Ctrl+Enter submits from any field.
-        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            log::info!("User confirmed commit (Ctrl+Enter)");
+        // Ctrl+S submits from any field. So does Ctrl+Enter, but many terminals
+        // send that as a plain Enter.
+        KeyCode::Char('s') | KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            log::info!("User confirmed commit");
             app.do_commit();
         }
+        // Other Ctrl shortcuts are not text. Ctrl+Alt is AltGr on some systems.
+        KeyCode::Char(_)
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) => {}
         KeyCode::Tab => {
             app.commit_active_field = match app.commit_active_field {
                 CommitField::Message => CommitField::Username,

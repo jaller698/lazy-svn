@@ -2,28 +2,42 @@
 
 use std::path::PathBuf;
 
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+#[derive(Clone)]
+pub struct Paths {
+    home: PathBuf,
 }
 
-/// `~/.local/share/lazy-svn`: the log and state kept between runs.
-pub fn data_dir() -> PathBuf {
-    home_dir().join(".local").join("share").join("lazy-svn")
-}
+impl Paths {
+    /// Paths in the user's home directory.
+    pub fn from_env() -> Paths {
+        Paths::in_home(
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(".")),
+        )
+    }
 
-/// The user's ignore patterns, one per line.
-pub fn ignore_file() -> PathBuf {
-    home_dir().join(".config").join("lazysvn").join("ignore")
-}
+    pub fn in_home(home: PathBuf) -> Paths {
+        Paths { home }
+    }
 
-/// The commit message kept after a cancelled or failed commit.
-pub fn commit_draft() -> PathBuf {
-    data_dir().join("commit_draft.txt")
-}
+    /// `~/.local/share/lazy-svn`: the log and state kept between runs.
+    pub fn data_dir(&self) -> PathBuf {
+        self.home.join(".local").join("share").join("lazy-svn")
+    }
 
-/// The files marked in the Files panel.
-pub fn selection() -> PathBuf {
-    data_dir().join("selected_files.txt")
+    /// The user's ignore patterns, one per line.
+    pub fn ignore_file(&self) -> PathBuf {
+        self.home.join(".config").join("lazysvn").join("ignore")
+    }
+
+    /// The commit message kept after a cancelled or failed commit.
+    pub fn commit_draft(&self) -> PathBuf {
+        self.data_dir().join("commit_draft.txt")
+    }
+
+    /// The files marked in the Files panel.
+    pub fn selection(&self) -> PathBuf {
+        self.data_dir().join("selected_files.txt")
+    }
 }

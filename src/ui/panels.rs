@@ -2,9 +2,10 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    text::Line,
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 
 use crate::app::App;
@@ -209,7 +210,46 @@ pub fn diff(f: &mut Frame, app: &mut App, area: Rect) {
             diff_style,
         ))
         .scroll((app.diff_scroll, 0))
-        .wrap(ratatui::widgets::Wrap { trim: false });
+        .wrap(Wrap { trim: false });
 
     f.render_widget(diff_paragraph, area);
+}
+
+/// The most lines an error may take up at the bottom of the screen.
+const MAX_STATUS_LINES: u16 = 6;
+
+/// Reserve room for the status bar when there is something to say.
+/// Returns the rest of the screen, then the bar.
+pub fn split_off_status_bar(app: &App, area: Rect) -> (Rect, Rect) {
+    let height = app.notice.as_ref().map_or(0, |notice| {
+        let width = area.width.max(1) as usize;
+        let lines: usize = notice
+            .text
+            .lines()
+            .map(|line| Line::from(line).width().div_ceil(width).max(1))
+            .sum();
+        (lines as u16).clamp(1, MAX_STATUS_LINES)
+    });
+    let [main, bar] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area);
+    (main, bar)
+}
+
+/// The outcome of the last action: green if it worked, red if it failed.
+pub fn status_bar(f: &mut Frame, app: &App, area: Rect) {
+    let Some(notice) = &app.notice else {
+        return;
+    };
+    let color = if notice.is_error {
+        Color::Red
+    } else {
+        Color::Green
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(notice.text.as_str())
+            .style(Style::default().fg(color))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }

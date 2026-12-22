@@ -2,41 +2,23 @@
 
 use super::App;
 use crate::svn;
-use log::{debug, error, info, warn};
+use log::{debug, info};
 use ratatui::widgets::ListState;
 
 impl App {
     pub fn refresh_branches(&mut self) {
         // Get the working copy URL and derive the branches URL by replacing /trunk with /branches
         debug!("Refreshing branch list");
-        let wc_url = match svn::working_copy_url() {
-            Some(url) if !url.is_empty() => url,
-            _ => {
-                warn!("Could not determine working copy URL for branch listing");
-                self.branch_list = vec!["Error: could not determine working copy URL".to_string()];
-                self.branch_list_state = ListState::default();
-                return;
-            }
-        };
-
-        let branches_url = wc_url.replace("/trunk", "/branches");
-        debug!("Listing branches at {branches_url}");
-        let output = match svn::list(&branches_url) {
-            Ok(o) if o.status.success() => svn::stdout(&o),
-            Ok(o) => {
-                let msg = svn::stderr(&o)
-                    .lines()
-                    .next()
-                    .unwrap_or("svn list failed")
-                    .to_string();
-                error!("svn list failed for {branches_url}: {msg}");
-                self.branch_list = vec![format!("Error: {msg}")];
-                self.branch_list_state = ListState::default();
-                return;
-            }
+        let result = self.svn.info().and_then(|info| {
+            let wc_url = svn::parse_info_field(&info, "URL")
+                .ok_or("could not determine working copy URL")?;
+            self.svn.list(&wc_url.replace("/trunk", "/branches"))
+        });
+        let output = match result {
+            Ok(output) => output,
             Err(e) => {
-                error!("Failed to run svn list: {e}");
-                self.branch_list = vec!["Error: failed to run svn".to_string()];
+                let first_line = e.lines().next().unwrap_or_default();
+                self.branch_list = vec![format!("Error: {first_line}")];
                 self.branch_list_state = ListState::default();
                 return;
             }

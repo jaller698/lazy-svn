@@ -1,32 +1,19 @@
 //! The Files panel: working-copy status, the file tree, marking files, and
-//! the add, delete, undo and revert actions.
+//! the add, delete and revert actions. Undo is in `trash`.
 
 use super::App;
 use super::ignore::matches_ignore_pattern;
-use crate::paths;
 use crate::svn;
 use crate::types::{ActiveWindow, FileTreeNode, SvnFile};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 impl App {
     pub fn refresh_status(&mut self) {
-        debug!("Refreshing SVN status");
-        let output = svn::status().map(|o| svn::stdout(&o)).unwrap_or_default();
-
-        let patterns = self.ignore_patterns.clone();
-        self.file_list = svn::parse_status(&output)
-            .into_iter()
-            .filter(|f| !patterns.iter().any(|p| matches_ignore_pattern(&f.path, p)))
-            .collect();
-
-        info!("SVN status: {} changed file(s)", self.file_list.len());
-
-        self.rebuild_visible_items();
+        self.reload_file_list();
+        self.update_shown_diff();
 
         if !self.visible_items.is_empty() && self.file_list_state.selected().is_none() {
             // Select the first file entry (skip directory rows at the top).
@@ -43,6 +30,23 @@ impl App {
         }
 
         self.refresh_working_copy_revision();
+    }
+
+    /// Run `svn status` and rebuild the tree, without touching the diff.
+    pub(super) fn reload_file_list(&mut self) {
+        debug!("Refreshing SVN status");
+        let result = self.svn.status();
+        let output = self.or_show_error(result).unwrap_or_default();
+
+        let patterns = self.ignore_patterns.clone();
+        self.file_list = svn::parse_status(&output)
+            .into_iter()
+            .filter(|f| !patterns.iter().any(|p| matches_ignore_pattern(&f.path, p)))
+            .collect();
+
+        info!("SVN status: {} changed file(s)", self.file_list.len());
+
+        self.rebuild_visible_items();
     }
 
     /// Rebuild `visible_items` from `file_list` while honouring `collapsed_dirs`.
@@ -233,7 +237,7 @@ impl App {
 
     /// Persist the current selection to disk.
     pub fn save_selection(&self) {
-        self.save_selection_to(&paths::selection());
+        self.save_selection_to(&self.paths.selection());
     }
 
     fn save_selection_to(&self, path: &Path) {
@@ -259,7 +263,7 @@ impl App {
 
     /// Load persisted selection from disk, ignoring files no longer present.
     pub fn load_selection(&mut self) {
-        self.load_selection_from(&paths::selection());
+        self.load_selection_from(&self.paths.selection());
     }
 
     fn load_selection_from(&mut self, path: &Path) {
@@ -285,17 +289,17 @@ impl App {
             .map(|f| (f.path.as_str(), f.status.as_str()))
             .collect();
 
-        let candidates: Vec<&str> = if self.selected_files.is_empty() {
+        let candidates: Vec<String> = if self.selected_files.is_empty() {
             self.file_list
                 .iter()
                 .filter(|f| f.status == "?")
-                .map(|f| f.path.as_str())
+                .map(|f| f.path.clone())
                 .collect()
         } else {
             self.selected_files
                 .iter()
                 .filter(|p| status_map.get(p.as_str()).map_or(false, |&s| s == "?"))
-                .map(|p| p.as_str())
+                .cloned()
                 .collect()
         };
 
@@ -305,14 +309,9 @@ impl App {
         }
 
         info!("Running svn add for {} file(s)", candidates.len());
-        match svn::add(&candidates) {
-            Ok(output) => {
-                if !output.status.success() {
-                    let stderr = svn::stderr(&output);
-                    error!("svn add failed: {stderr}");
-                }
-            }
-            Err(e) => error!("Failed to run svn add: {e}"),
+        match self.svn.add(&candidates) {
+            Ok(_) => self.show_info(format!("Added {} item(s)", candidates.len())),
+            Err(e) => self.show_error(e),
         }
 
         self.refresh_status();
@@ -322,7 +321,7 @@ impl App {
     /// If no files are marked, operates on the currently selected item.
     /// Transitions to the ConfirmDelete window so the user can confirm.
     pub fn svn_delete_marked(&mut self) {
-        let targets: Vec<String> = if self.selected_files.is_empty() {
+        let mut targets: Vec<String> = if self.selected_files.is_empty() {
             // Fall back to whatever item is currently highlighted.
             if let Some(i) = self.file_list_state.selected() {
                 match self.visible_items.get(i) {
@@ -351,111 +350,9 @@ impl App {
             return;
         }
 
+        targets.sort();
         self.delete_targets = targets;
         self.active_window = ActiveWindow::ConfirmDelete;
-    }
-
-    /// Called when the user confirms the delete prompt (presses 'y').
-    /// Backs up the targets to `/tmp/lazy-svn/<timestamp>/` then runs
-    /// `svn delete --force`, and stores the backup location for undo.
-    pub fn confirm_delete(&mut self) {
-        let targets: Vec<String> = std::mem::take(&mut self.delete_targets);
-        if targets.is_empty() {
-            self.active_window = ActiveWindow::ChangedFiles;
-            return;
-        }
-
-        // Create a timestamped backup directory (owner-only permissions on Unix).
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let backup_dir = PathBuf::from(format!("/tmp/lazy-svn/{}", timestamp));
-        if let Err(e) = fs::create_dir_all(&backup_dir) {
-            error!("Failed to create backup root {:?}: {}", backup_dir, e);
-        }
-        #[cfg(unix)]
-        {
-            let perms = fs::Permissions::from_mode(0o700);
-            if let Err(e) = fs::set_permissions(&backup_dir, perms) {
-                error!("Failed to set permissions on backup dir: {}", e);
-            }
-        }
-
-        // Copy each target file into the backup directory, preserving relative paths.
-        // SVN status paths are always relative (e.g. "src/main.rs"); trim_start_matches('/')
-        // is a no-op for them but keeps the join safe for absolute paths.
-        for target in &targets {
-            let backup_path = backup_dir.join(target.trim_start_matches('/'));
-            if let Some(parent) = backup_path.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    error!("Failed to create backup dir {:?}: {}", parent, e);
-                }
-            }
-            if Path::new(target).is_file() {
-                if let Err(e) = fs::copy(target, &backup_path) {
-                    error!("Failed to backup {}: {}", target, e);
-                }
-            }
-        }
-
-        info!("Running svn delete for {} item(s)", targets.len());
-        debug!("svn delete targets: {:?}", targets);
-        match svn::delete_force(&targets) {
-            Ok(output) => {
-                if !output.status.success() {
-                    let stderr = svn::stderr(&output);
-                    error!("svn delete failed: {stderr}");
-                }
-            }
-            Err(e) => error!("Failed to run svn delete: {e}"),
-        }
-
-        self.last_backup = Some((backup_dir, targets));
-        self.selected_files.clear();
-        self.save_selection();
-        self.active_window = ActiveWindow::ChangedFiles;
-        self.refresh_status();
-    }
-
-    /// Undo the last delete by restoring files from the backup directory.
-    /// Only one level of undo is supported; calling this a second time without
-    /// an intervening delete does nothing.
-    pub fn undo_last_delete(&mut self) {
-        let Some((backup_dir, paths)) = self.last_backup.take() else {
-            debug!("undo_last_delete: nothing to undo");
-            return;
-        };
-
-        info!("Undoing last delete ({} item(s))", paths.len());
-        for original_path in &paths {
-            let backup_path = backup_dir.join(original_path.trim_start_matches('/'));
-            if backup_path.exists() {
-                // Recreate parent directory if needed.
-                if let Some(parent) = Path::new(original_path).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        if let Err(e) = fs::create_dir_all(parent) {
-                            error!("Failed to recreate dir {:?}: {}", parent, e);
-                        }
-                    }
-                }
-                if let Err(e) = fs::copy(&backup_path, original_path) {
-                    error!("Failed to restore {}: {}", original_path, e);
-                }
-            } else {
-                warn!(
-                    "undo_last_delete: backup missing for '{}' (expected at {:?}), skipping",
-                    original_path, backup_path
-                );
-            }
-        }
-
-        // Revert SVN state for any previously-versioned files.
-        if let Err(e) = svn::revert(&paths) {
-            error!("Failed to run svn revert during undo: {e}");
-        }
-
-        self.refresh_status();
     }
 
     /// Prepare `svn revert` for the currently highlighted item.
@@ -499,14 +396,9 @@ impl App {
         }
 
         info!("Running svn revert for {} item(s)", targets.len());
-        match svn::revert(&targets) {
-            Ok(output) => {
-                if !output.status.success() {
-                    let stderr = svn::stderr(&output);
-                    error!("svn revert failed for {:?}: {stderr}", targets);
-                }
-            }
-            Err(e) => error!("Failed to run svn revert: {e}"),
+        match self.svn.revert(&targets) {
+            Ok(_) => self.show_info(format!("Reverted {} item(s)", targets.len())),
+            Err(e) => self.show_error(e),
         }
 
         self.selected_files.clear();

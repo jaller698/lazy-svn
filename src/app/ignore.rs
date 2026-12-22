@@ -1,7 +1,6 @@
 //! The ignore list: glob matching and the `~/.config/lazysvn/ignore` file.
 
 use super::App;
-use crate::paths;
 use crate::types::{ActiveWindow, FileTreeNode};
 use log::{debug, error, info, warn};
 use std::fs;
@@ -96,7 +95,7 @@ impl App {
     /// Load ignore patterns from `~/.config/lazysvn/ignore`, creating the file
     /// (and its parent directories) if it does not yet exist.
     pub fn load_ignore_patterns(&mut self) {
-        let path = paths::ignore_file();
+        let path = self.paths.ignore_file();
         if let Some(parent) = path.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
                 warn!("Could not create ignore file directory {:?}: {}", parent, e);
@@ -148,7 +147,7 @@ impl App {
             return;
         };
 
-        let path = paths::ignore_file();
+        let path = self.paths.ignore_file();
         // Read existing contents so we can append without duplicating.
         let existing = fs::read_to_string(&path).unwrap_or_default();
         let already_present = existing.lines().any(|l| l.trim() == target.as_str());
@@ -164,11 +163,15 @@ impl App {
                     use std::io::Write;
                     if let Err(e) = file.write_all(new_line.as_bytes()) {
                         error!("Failed to write to ignore file {:?}: {}", path, e);
+                        self.show_error(format!("Could not write {}: {e}", path.display()));
                     } else {
                         info!("Added '{}' to ignore file", target);
                     }
                 }
-                Err(e) => error!("Failed to open ignore file {:?}: {}", path, e),
+                Err(e) => {
+                    error!("Failed to open ignore file {:?}: {}", path, e);
+                    self.show_error(format!("Could not open {}: {e}", path.display()));
+                }
             }
         } else {
             debug!("'{}' is already in the ignore file", target);

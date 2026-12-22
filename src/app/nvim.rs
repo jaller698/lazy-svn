@@ -1,8 +1,7 @@
 //! Opening the current diff in the Neovim instance that hosts lazySVN.
 
 use super::App;
-use crate::svn;
-use log::{debug, error, info, warn};
+use log::{error, info};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +19,7 @@ fn vim_single_quote(value: &str) -> String {
 
 fn build_nvim_open_diff_expr(left: &Path, right: &Path, title: &str) -> String {
     format!(
-        "v:lua.LazySvnOpenDiff({},{},{})",
+        "v:lua.require'lazy-svn'.open_diff({},{},{})",
         vim_single_quote(left.to_string_lossy().as_ref()),
         vim_single_quote(right.to_string_lossy().as_ref()),
         vim_single_quote(title),
@@ -46,25 +45,6 @@ fn temp_diff_file_path(hint: &str, side: &str) -> PathBuf {
 }
 
 impl App {
-    fn svn_cat(target: &str, revision: &str) -> String {
-        match svn::cat(target, revision) {
-            Ok(out) if out.status.success() => svn::stdout(&out),
-            Ok(out) => {
-                debug!(
-                    "svn cat failed for target '{}' @ {}: {}",
-                    target,
-                    revision,
-                    svn::stderr(&out)
-                );
-                String::new()
-            }
-            Err(e) => {
-                debug!("Failed to run svn cat for '{}' @ {}: {e}", target, revision);
-                String::new()
-            }
-        }
-    }
-
     fn write_temp_diff_file(hint: &str, side: &str, content: &str) -> Option<PathBuf> {
         let path = temp_diff_file_path(hint, side);
         if let Err(e) = fs::write(&path, content) {
@@ -88,13 +68,13 @@ impl App {
         let left = if status == "A" || status == "?" {
             String::new()
         } else {
-            Self::svn_cat(path, "BASE")
+            self.svn.cat(path, "BASE").unwrap_or_default()
         };
 
         let right = if status == "D" {
             String::new()
         } else {
-            fs::read(path)
+            fs::read(self.svn.dir.join(path))
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                 .unwrap_or_default()
         };
@@ -117,22 +97,22 @@ impl App {
         let left = if file.status.starts_with('A') || rev_number == 0 {
             String::new()
         } else {
-            Self::svn_cat(&file.path, &prev_rev)
+            self.svn.cat(&file.path, &prev_rev).unwrap_or_default()
         };
         let right = if file.status.starts_with('D') {
             String::new()
         } else {
-            Self::svn_cat(&file.path, rev_num)
+            self.svn.cat(&file.path, rev_num).unwrap_or_default()
         };
         let title = format!("{} (r{} ↔ r{})", file.path, prev_rev, rev_num);
 
         Some((left, right, title, file.path.clone()))
     }
 
-    pub fn open_current_diff_in_nvim(&self) {
+    pub fn open_current_diff_in_nvim(&mut self) {
         let Some(server) = nvim_server_address() else {
-            warn!(
-                "Cannot open diff in Neovim: NVIM server address was not found (expected NVIM from v:servername)"
+            self.show_error(
+                "Not running inside Neovim. Open lazySVN with :LazySVN to use this key",
             );
             return;
         };
@@ -143,7 +123,7 @@ impl App {
         } else if let Some((left, right, title, hint)) = self.revision_file_diff_contents() {
             (left, right, title, hint)
         } else {
-            warn!("No file-level diff selected to open in Neovim");
+            self.show_error("Select a single file first");
             return;
         };
 
@@ -160,22 +140,19 @@ impl App {
             .arg(&server)
             .arg("--remote-expr")
             .arg(&expr)
-            .status()
+            .output()
         {
-            Ok(status) if status.success() => {
+            Ok(output) if output.status.success() => {
                 info!("Opened diff in Neovim for '{}'", title);
             }
-            Ok(status) => {
-                warn!(
-                    "Neovim remote call failed with status {} while opening '{}'",
-                    status, title
-                );
+            Ok(output) => {
+                let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                error!("Neovim could not open '{title}': {message}");
+                self.show_error(format!("Neovim could not open the diff: {message}"));
             }
             Err(e) => {
-                error!(
-                    "Failed to invoke Neovim remote command for '{}': {e}",
-                    title
-                );
+                error!("Failed to run nvim for '{title}': {e}");
+                self.show_error(format!("Could not run nvim: {e}"));
             }
         }
     }
@@ -193,7 +170,7 @@ mod tests {
 
         assert_eq!(
             expr,
-            "v:lua.LazySvnOpenDiff('/tmp/left''file.rs','/tmp/right file.rs','title''s test')"
+            "v:lua.require'lazy-svn'.open_diff('/tmp/left''file.rs','/tmp/right file.rs','title''s test')"
         );
     }
 

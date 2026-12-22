@@ -12,10 +12,12 @@ use crate::app::App;
 use crate::types::ActiveWindow;
 
 pub fn ui(f: &mut Frame, app: &mut App) {
+    let (main, status_bar) = panels::split_off_status_bar(app, f.area());
+
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(f.area());
+        .split(main);
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -39,6 +41,9 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ActiveWindow::Help => popups::help(f),
         _ => {}
     }
+
+    // Last, so that a popup never hides an error.
+    panels::status_bar(f, app, status_bar);
 }
 
 #[cfg(test)]

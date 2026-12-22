@@ -1,10 +1,8 @@
 //! The commit popup: message editing, draft persistence and `svn commit`.
 
 use super::App;
-use crate::paths;
-use crate::svn;
 use crate::types::{ActiveWindow, CommitField};
-use log::{error, info, warn};
+use log::{info, warn};
 use std::fs;
 use std::path::Path;
 
@@ -116,7 +114,7 @@ impl App {
     /// Persist the current commit message to disk as a draft so it survives
     /// Esc cancellations and commit failures.
     pub fn save_commit_draft(&self) {
-        self.save_commit_draft_to(&paths::commit_draft());
+        self.save_commit_draft_to(&self.paths.commit_draft());
     }
 
     fn save_commit_draft_to(&self, path: &Path) {
@@ -140,7 +138,7 @@ impl App {
     /// Load a previously saved commit draft from disk into `commit_message`,
     /// placing the cursor at the end.  Does nothing if no draft exists.
     pub fn load_commit_draft(&mut self) {
-        self.load_commit_draft_from(&paths::commit_draft());
+        self.load_commit_draft_from(&self.paths.commit_draft());
     }
 
     fn load_commit_draft_from(&mut self, path: &Path) {
@@ -160,7 +158,7 @@ impl App {
 
     /// Remove the draft file from disk (called after a successful commit).
     pub fn clear_commit_draft(&self) {
-        self.clear_commit_draft_at(&paths::commit_draft());
+        self.clear_commit_draft_at(&self.paths.commit_draft());
     }
 
     fn clear_commit_draft_at(&self, path: &Path) {
@@ -181,122 +179,74 @@ impl App {
     pub fn do_commit(&mut self) -> bool {
         let message = self.commit_message.trim().to_string();
         if message.is_empty() {
-            warn!("do_commit: empty commit message, aborting");
+            self.show_error("Write a commit message first");
             return false;
         }
 
-        // Build status map to identify unversioned (`?`) files.
-        let status_map: std::collections::HashMap<&str, &str> = self
-            .file_list
-            .iter()
-            .map(|f| (f.path.as_str(), f.status.as_str()))
-            .collect();
-
-        let files: Vec<String> = if self.selected_files.is_empty() {
+        let mut files: Vec<String> = if self.selected_files.is_empty() {
             self.file_list.iter().map(|f| f.path.clone()).collect()
         } else {
             self.selected_files.iter().cloned().collect()
         };
+        files.sort();
 
         if files.is_empty() {
-            warn!("do_commit: no files to commit");
+            self.show_error("There is nothing to commit");
             return false;
         }
 
-        // Run `svn add` on any unversioned (`?`) files before committing so that
-        // SVN accepts them and doesn't return E200009.
-        let unversioned: Vec<&str> = files
-            .iter()
-            .filter(|p| status_map.get(p.as_str()).map_or(false, |&s| s == "?"))
-            .map(|p| p.as_str())
-            .collect();
-
-        if !unversioned.is_empty() {
-            info!(
-                "Running svn add for {} unversioned file(s)",
-                unversioned.len()
-            );
-            match svn::add(&unversioned) {
-                Ok(output) => {
-                    if !output.status.success() {
-                        let stderr = svn::stderr(&output);
-                        error!("svn add failed for {} file(s): {stderr}", unversioned.len());
-                        return false;
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to run svn add: {e}");
-                    return false;
-                }
-            }
+        if let Err(e) = self.commit_files(&message, &files) {
+            self.show_error(e);
+            // Save draft so the message survives even if the app is closed.
+            self.save_commit_draft();
+            // Files may have been added or deleted before the commit failed.
+            // Leave the popup open so the user can fix the message and retry.
+            self.reload_file_list();
+            return false;
         }
 
-        // Similarly, run `svn delete` on any missing (`!`) files so that they are removed from the commit.
-        let missing: Vec<&str> = files
-            .iter()
-            .filter(|p| status_map.get(p.as_str()).map_or(false, |&s| s == "!"))
-            .map(|p| p.as_str())
-            .collect();
+        info!("svn commit succeeded");
+        self.selected_files.clear();
+        self.save_selection();
+        self.commit_message.clear();
+        self.commit_message_cursor = 0;
+        self.commit_username.clear();
+        self.commit_password.clear();
+        self.commit_active_field = CommitField::Message;
+        self.active_window = ActiveWindow::ChangedFiles;
+        self.clear_commit_draft();
+        self.show_info(format!("Committed {} item(s)", files.len()));
+        self.refresh_status();
+        true
+    }
 
+    fn commit_files(&self, message: &str, files: &[String]) -> Result<(), String> {
+        let with_status = |status: &str| -> Vec<&str> {
+            self.file_list
+                .iter()
+                .filter(|f| f.status == status && files.contains(&f.path))
+                .map(|f| f.path.as_str())
+                .collect()
+        };
+
+        // Unversioned files have to be added first, or SVN refuses with E200009.
+        let unversioned = with_status("?");
+        if !unversioned.is_empty() {
+            info!("Adding {} unversioned file(s)", unversioned.len());
+            self.svn.add(&unversioned)?;
+        }
+
+        // Likewise, record missing files as deleted.
+        let missing = with_status("!");
         if !missing.is_empty() {
-            info!("Running svn delete for {} missing file(s)", missing.len());
-            match svn::delete(&missing) {
-                Ok(output) => {
-                    if !output.status.success() {
-                        let stderr = svn::stderr(&output);
-                        error!("svn delete failed for {} file(s): {stderr}", missing.len());
-                        return false;
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to run svn delete: {e}");
-                    return false;
-                }
-            }
+            info!("Deleting {} missing file(s)", missing.len());
+            self.svn.delete(&missing)?;
         }
 
         info!("Running svn commit for {} file(s)", files.len());
-
-        let mut commit_succeeded = false;
-        match svn::commit(
-            &message,
-            &self.commit_username,
-            &self.commit_password,
-            &files,
-        ) {
-            Ok(output) => {
-                if output.status.success() {
-                    info!("svn commit succeeded");
-                    commit_succeeded = true;
-                } else {
-                    let stderr = svn::stderr(&output);
-                    error!("svn commit failed: {stderr}");
-                    // Save draft so the message survives even if the app is closed.
-                    self.save_commit_draft();
-                }
-            }
-            Err(e) => {
-                error!("Failed to run svn commit: {e}");
-                self.save_commit_draft();
-            }
-        }
-
-        if commit_succeeded {
-            self.selected_files.clear();
-            self.save_selection();
-            self.commit_message.clear();
-            self.commit_message_cursor = 0;
-            self.commit_username.clear();
-            self.commit_password.clear();
-            self.commit_active_field = CommitField::Message;
-            self.active_window = ActiveWindow::ChangedFiles;
-            self.clear_commit_draft();
-            self.refresh_status();
-            true
-        } else {
-            // Leave the popup open so the user can fix the message and retry.
-            false
-        }
+        self.svn
+            .commit(message, &self.commit_username, &self.commit_password, files)?;
+        Ok(())
     }
 }
 

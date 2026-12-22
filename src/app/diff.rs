@@ -1,29 +1,38 @@
 //! The Diff panel: loading, colouring and scrolling diffs.
 
 use super::App;
-use crate::svn;
 use crate::types::FileTreeNode;
-use log::{debug, error};
+use log::debug;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 impl App {
+    /// Show the diff of the file under the cursor. On a folder this does nothing.
     pub fn refresh_diff(&mut self) {
         if let Some(i) = self.file_list_state.selected() {
-            if let Some(FileTreeNode::File { path, .. }) = self.visible_items.get(i) {
+            if let Some(FileTreeNode::File { path, status, .. }) = self.visible_items.get(i) {
                 let path = path.clone();
                 debug!("Fetching diff for file: {}", path);
-                let output = svn::diff_file(&path)
-                    .map(|o| svn::stdout(&o))
-                    .unwrap_or_else(|e| {
-                        error!("Failed to fetch diff for {}: {e}", path);
-                        "Error fetching diff".into()
-                    });
+                let output = if status == "?" {
+                    "Not under version control yet. Press a in the Files panel to add it.".into()
+                } else {
+                    // On failure the reason takes the place of the diff.
+                    self.svn.diff_file(&path).unwrap_or_else(|e| e)
+                };
 
                 self.current_diff = Self::style_diff_output(&output);
                 self.diff_scroll = 0;
                 self.current_diff_file = Some(path);
             }
+        }
+    }
+
+    /// After files changed on disk, replace a file diff that is out of date.
+    pub(super) fn update_shown_diff(&mut self) {
+        if self.current_diff_file.take().is_some() {
+            self.current_diff = Vec::new();
+            self.diff_scroll = 0;
+            self.refresh_diff();
         }
     }
 
@@ -65,25 +74,32 @@ impl App {
     }
 
     pub fn scroll_diff_next_hunk(&mut self) {
-        let start = (self.diff_scroll as usize).saturating_add(1);
-        if let Some(offset) = self.current_diff[start..].iter().position(|line| {
-            line.spans
-                .first()
-                .map_or(false, |s| s.content.starts_with("@@"))
-        }) {
-            self.diff_scroll = (start + offset) as u16;
+        let current = self.diff_scroll as usize;
+        let next = self.hunk_starts().find(|&i| i > current);
+        if let Some(next) = next {
+            self.diff_scroll = next as u16;
         }
     }
 
     pub fn scroll_diff_prev_hunk(&mut self) {
-        let end = self.diff_scroll as usize;
-        if let Some(pos) = self.current_diff[..end].iter().rposition(|line| {
-            line.spans
-                .first()
-                .map_or(false, |s| s.content.starts_with("@@"))
-        }) {
-            self.diff_scroll = pos as u16;
+        let current = self.diff_scroll as usize;
+        let previous = self.hunk_starts().take_while(|&i| i < current).last();
+        if let Some(previous) = previous {
+            self.diff_scroll = previous as u16;
         }
+    }
+
+    /// The line numbers in the diff where a hunk starts.
+    fn hunk_starts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.current_diff
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.spans
+                    .first()
+                    .is_some_and(|s| s.content.starts_with("@@"))
+            })
+            .map(|(i, _)| i)
     }
 }
 
@@ -159,6 +175,15 @@ mod tests {
 
         app.scroll_diff_next_hunk();
         assert_eq!(app.diff_scroll, 3); // second `@@` is at index 3
+    }
+
+    #[test]
+    fn test_hunk_navigation_on_empty_diff_does_not_panic() {
+        let mut app = App::test_new();
+        app.current_diff = Vec::new();
+        app.scroll_diff_next_hunk();
+        app.scroll_diff_prev_hunk();
+        assert_eq!(app.diff_scroll, 0);
     }
 
     #[test]

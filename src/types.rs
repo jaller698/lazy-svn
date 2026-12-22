@@ -134,7 +134,7 @@ pub const KEYBINDINGS: &[Keybinding] = &[
     },
     Keybinding {
         key: "r",
-        description: "Revert marked files via svn revert (Files panel, asks for confirmation) / Refresh all data (other panels)",
+        description: "Revert the file or folder under the cursor (Files panel, asks for confirmation) / Refresh all data (other panels)",
     },
     Keybinding {
         key: "l",
@@ -158,11 +158,11 @@ pub const KEYBINDINGS: &[Keybinding] = &[
     },
     Keybinding {
         key: "u",
-        description: "Undo last delete — restore files from backup (Files panel only, one level)",
+        description: "Undo the last delete, including uncommitted changes (Files panel only, one level)",
     },
     Keybinding {
         key: "c",
-        description: "Open commit popup (Files panel only)",
+        description: "Open commit popup, Ctrl+S commits (Files panel only)",
     },
     Keybinding {
         key: "i",

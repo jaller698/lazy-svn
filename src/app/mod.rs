@@ -9,7 +9,12 @@ mod files;
 mod ignore;
 mod nvim;
 mod revisions;
+#[cfg(test)]
+mod svn_tests;
+mod trash;
 
+use crate::paths::Paths;
+use crate::svn::Svn;
 use crate::types::{
     ActiveWindow, CommitField, FileTreeNode, SvnFile, SvnRevision, SvnRevisionFile,
 };
@@ -18,9 +23,21 @@ use ratatui::widgets::ListState;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use trash::Trash;
+
 const REVISION_LOAD_BATCH_SIZE: usize = 50;
 
+/// A message for the status bar. It goes away at the next key press.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool,
+}
+
 pub struct App {
+    pub svn: Svn,
+    pub paths: Paths,
+    pub notice: Option<Notice>,
     pub active_window: ActiveWindow,
     /// Window that was active before the help popup was opened; used to
     /// restore focus when help is closed.
@@ -69,9 +86,8 @@ pub struct App {
     pub delete_targets: Vec<String>,
     /// Targets pending y/n confirmation before `svn revert` runs.
     pub revert_targets: Vec<String>,
-    /// Backup created before the last `svn delete`.
-    /// Tuple of (backup_dir, original_paths); cleared after undo.
-    pub last_backup: Option<(PathBuf, Vec<String>)>,
+    /// What the last `svn delete` removed; cleared after undo.
+    pub last_backup: Option<Trash>,
     /// Patterns loaded from `~/.config/lazysvn/ignore`; files matching any of
     /// these are hidden from the Files panel.
     pub ignore_patterns: Vec<String>,
@@ -82,18 +98,30 @@ pub struct App {
 impl App {
     /// Load everything for the working copy in the current directory.
     pub fn new() -> App {
-        let mut app = App::empty();
+        let svn = Svn {
+            dir: PathBuf::from("."),
+        };
+        App::open(svn, Paths::from_env())
+    }
+
+    fn open(svn: Svn, paths: Paths) -> App {
+        let mut app = App::empty(svn, paths);
         app.load_ignore_patterns();
         app.refresh_status();
         app.load_selection();
         app.refresh_branches();
         app.refresh_log();
+        // Loading the log shows a revision, but the cursor is on a file.
+        app.refresh_diff();
         app
     }
 
     /// The initial state, without running any SVN commands.
-    fn empty() -> App {
+    fn empty(svn: Svn, paths: Paths) -> App {
         App {
+            svn,
+            paths,
+            notice: None,
             active_window: ActiveWindow::ChangedFiles,
             prev_window: None,
             file_list: Vec::new(),
@@ -129,7 +157,33 @@ impl App {
     /// Construct a minimal `App` for use in tests without running any SVN commands.
     #[cfg(test)]
     pub fn test_new() -> App {
-        App::empty()
+        // Nothing can exist here, so tests can't touch the real settings.
+        let nowhere = PathBuf::from("/dev/null/lazy-svn-test");
+        let svn = Svn {
+            dir: nowhere.clone(),
+        };
+        App::empty(svn, Paths::in_home(nowhere))
+    }
+
+    /// Tell the user that something went wrong.
+    pub fn show_error(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            is_error: true,
+        });
+    }
+
+    /// Tell the user what just happened.
+    pub fn show_info(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            is_error: false,
+        });
+    }
+
+    /// Return the output of an SVN command, or show its error.
+    fn or_show_error(&mut self, result: Result<String, String>) -> Option<String> {
+        result.map_err(|e| self.show_error(e)).ok()
     }
 
     /// Open the help window, saving the current active window so it can be

@@ -3,14 +3,15 @@
 use super::App;
 use super::REVISION_LOAD_BATCH_SIZE;
 use crate::svn;
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 impl App {
     pub fn refresh_working_copy_revision(&mut self) {
         debug!("Refreshing working copy revision info");
-        let output = svn::info().map(|o| svn::stdout(&o)).unwrap_or_default();
+        let result = self.svn.info();
+        let output = self.or_show_error(result).unwrap_or_default();
 
         self.working_copy_revision = svn::parse_info_field(&output, "Revision");
         self.repository_url = svn::parse_info_field(&output, "URL");
@@ -24,9 +25,8 @@ impl App {
 
     pub fn refresh_log(&mut self) {
         debug!("Fetching SVN log");
-        let output = svn::log(self.revision_log_limit)
-            .map(|o| svn::stdout(&o))
-            .unwrap_or_default();
+        let result = self.svn.log(self.revision_log_limit);
+        let output = self.or_show_error(result).unwrap_or_default();
         self.revision_list = svn::parse_log(&output);
 
         if !self.revision_list.is_empty() && self.revision_list_state.selected().is_none() {
@@ -67,12 +67,10 @@ impl App {
                     self.current_diff_file = None;
                     return;
                 }
-                let output = svn::diff_revision(rev_num, self.repository_url.as_deref())
-                    .map(|o| svn::stdout(&o))
-                    .unwrap_or_else(|e| {
-                        error!("Failed to fetch revision diff for {rev_num}: {e}");
-                        "Error fetching revision diff".into()
-                    });
+                let output = self
+                    .svn
+                    .diff_revision(rev_num, self.repository_url.as_deref())
+                    .unwrap_or_else(|e| e);
                 let revision_info = format!(
                     "Revision {}: {} | {} | {}",
                     rev.revision, rev.author, rev.date, rev.message
@@ -113,8 +111,9 @@ impl App {
             return;
         }
 
-        let output = svn::diff_summary(rev_num, self.repository_url.as_deref())
-            .map(|o| svn::stdout(&o))
+        let output = self
+            .svn
+            .diff_summary(rev_num, self.repository_url.as_deref())
             .unwrap_or_default();
         self.revision_files = svn::parse_diff_summary(&output);
 
@@ -214,12 +213,10 @@ impl App {
             return;
         }
 
-        let output = svn::diff_revision(rev_num, Some(&file.path))
-            .map(|o| svn::stdout(&o))
-            .unwrap_or_else(|e| {
-                error!("Failed to fetch revision file diff for {}: {e}", file.path);
-                "Error fetching revision file diff".into()
-            });
+        let output = self
+            .svn
+            .diff_revision(rev_num, Some(&file.path))
+            .unwrap_or_else(|e| e);
 
         let header = Line::from(Span::styled(
             format!("Revision {} file: {}", rev.revision, file.path),
@@ -237,13 +234,22 @@ impl App {
     pub fn update_to_revision(&mut self) {
         if let Some(i) = self.revision_list_state.selected() {
             if let Some(rev) = self.revision_list.get(i) {
-                let rev_num = Self::revision_number(&rev.revision);
+                let rev_num = Self::revision_number(&rev.revision).to_string();
+                let rev_num = rev_num.as_str();
                 if !rev_num.chars().all(|c| c.is_ascii_digit()) {
                     warn!("update_to_revision: invalid revision number: {rev_num}");
                     return;
                 }
                 info!("Updating working copy to revision {rev_num}");
-                svn::update(rev_num).ok();
+                match self.svn.update(rev_num) {
+                    Ok(output) if svn::has_conflicts(&output) => {
+                        self.show_error(format!(
+                            "Updated to r{rev_num}, with conflicts to resolve"
+                        ));
+                    }
+                    Ok(_) => self.show_info(format!("Updated to r{rev_num}")),
+                    Err(e) => self.show_error(e),
+                }
                 self.refresh_status();
             }
         }
