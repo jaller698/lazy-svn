@@ -7,6 +7,7 @@ mod branches;
 mod commit;
 mod cursor;
 mod diff;
+mod editor;
 mod files;
 mod hunk;
 mod ignore;
@@ -20,16 +21,16 @@ mod trash;
 use crate::jobs::{Jobs, Slot};
 use crate::paths::Paths;
 use crate::svn::Svn;
-use crate::types::{
-    ActiveWindow, Branch, CommitField, FileTreeNode, SvnFile, SvnRevision, SvnRevisionFile,
-};
+use crate::types::{ActiveWindow, Branch, FileTreeNode, SvnFile, SvnRevision, SvnRevisionFile};
 use ratatui::text::Line;
 use ratatui::widgets::ListState;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+pub use commit::CommitForm;
 pub use cursor::PanelAreas;
+pub use editor::{AfterEditing, EditorRequest};
 use hunk::HunkTarget;
 pub use search::Search;
 use trash::Trash;
@@ -122,22 +123,11 @@ pub struct App {
     pub quit_when_done: bool,
     pub working_copy_revision: Option<String>,
     pub repository_url: Option<String>,
-    /// Commit message being composed in the commit popup.
-    pub commit_message: String,
-    /// Byte offset of the cursor within `commit_message`.
-    /// Always kept at a valid UTF-8 char boundary.
-    pub commit_message_cursor: usize,
-    /// Optional SVN username for the commit.
-    pub commit_username: String,
-    /// Optional SVN password for the commit.
-    /// The password is stored as a plain `String` and is cleared immediately after
-    /// the commit completes or is cancelled. It is never written to disk by this
-    /// application, but may briefly be visible in process argument lists when passed
-    /// to `svn` via `--password`. Users who require stronger security should rely on
-    /// SVN's own credential caching (~/.subversion/auth) instead.
-    pub commit_password: String,
-    /// Which field is currently active in the commit popup.
-    pub commit_active_field: CommitField,
+    pub commit: CommitForm,
+    /// Set when the main loop has to run an editor on the terminal.
+    pub editor_request: Option<EditorRequest>,
+    /// Whether the user already tried to quit while the message is in Neovim.
+    quit_confirmed: bool,
     /// Targets pending y/n confirmation before `svn delete` runs.
     pub delete_targets: Vec<String>,
     /// Targets pending y/n confirmation before `svn revert` runs.
@@ -208,11 +198,9 @@ impl App {
             quit_when_done: false,
             working_copy_revision: None,
             repository_url: None,
-            commit_message: String::new(),
-            commit_message_cursor: 0,
-            commit_username: String::new(),
-            commit_password: String::new(),
-            commit_active_field: CommitField::Message,
+            commit: CommitForm::default(),
+            editor_request: None,
+            quit_confirmed: false,
             delete_targets: Vec::new(),
             revert_targets: Vec::new(),
             hunk_target: None,

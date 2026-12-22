@@ -1,115 +1,73 @@
 //! The commit popup: message editing, draft persistence and `svn commit`.
 
-use super::App;
+use super::{AfterEditing, App};
 use crate::svn::Svn;
+use crate::text::TextInput;
 use crate::types::{ActiveWindow, CommitField, SvnFile};
 use log::{info, warn};
 use std::fs;
 use std::path::Path;
 
+/// What the user fills in to commit.
+#[derive(Default)]
+pub struct CommitForm {
+    pub message: TextInput,
+    pub username: TextInput,
+    /// Kept only until the commit is done or cancelled, and never written to
+    /// disk. While `svn` runs it may be visible in the list of processes,
+    /// because it is passed with `--password`. SVN can store credentials
+    /// itself (in `~/.subversion/auth`), which is safer.
+    pub password: TextInput,
+    /// The field that receives what the user types.
+    pub active_field: CommitField,
+}
+
+impl CommitForm {
+    pub fn active_input(&mut self) -> &mut TextInput {
+        match self.active_field {
+            CommitField::Message => &mut self.message,
+            CommitField::Username => &mut self.username,
+            CommitField::Password => &mut self.password,
+        }
+    }
+}
+
 impl App {
-    /// Returns the (line_index, column) of the commit message cursor.
-    /// Both values are zero-based and measured in characters (not bytes).
-    pub fn commit_cursor_line_col(&self) -> (usize, usize) {
-        let before = &self.commit_message[..self.commit_message_cursor];
-        let line_idx = before.matches('\n').count();
-        let last_newline = before.rfind('\n').map_or(0, |i| i + 1);
-        let col = before[last_newline..].chars().count();
-        (line_idx, col)
+    /// Open the commit window, with the draft if there is one.
+    pub fn open_commit_window(&mut self) {
+        self.load_draft_if_empty();
+        self.active_window = ActiveWindow::Commit;
     }
 
-    /// Insert `c` at the current cursor position and advance the cursor.
-    pub fn commit_message_insert_char(&mut self, c: char) {
-        self.commit_message.insert(self.commit_message_cursor, c);
-        self.commit_message_cursor += c.len_utf8();
+    /// Write the message in an editor right away, and commit when it is saved.
+    pub fn commit_with_editor(&mut self) {
+        self.load_draft_if_empty();
+        self.edit_commit_message(AfterEditing::Commit);
     }
 
-    /// Delete the character immediately before the cursor (backspace).
-    pub fn commit_message_delete_before_cursor(&mut self) {
-        if self.commit_message_cursor == 0 {
-            return;
+    fn load_draft_if_empty(&mut self) {
+        if self.commit.message.is_empty() {
+            self.load_commit_draft();
         }
-        let before = &self.commit_message[..self.commit_message_cursor];
-        let prev_char_len = before.chars().last().map_or(0, |c| c.len_utf8());
-        let new_cursor = self.commit_message_cursor - prev_char_len;
-        self.commit_message.remove(new_cursor);
-        self.commit_message_cursor = new_cursor;
     }
 
-    /// Move the commit message cursor one character to the left.
-    pub fn commit_message_move_left(&mut self) {
-        if self.commit_message_cursor == 0 {
-            return;
-        }
-        let before = &self.commit_message[..self.commit_message_cursor];
-        let prev_char_len = before.chars().last().map_or(0, |c| c.len_utf8());
-        self.commit_message_cursor -= prev_char_len;
+    /// Close the commit window. The message stays available as a draft.
+    pub fn cancel_commit(&mut self) {
+        self.save_commit_draft();
+        self.active_window = ActiveWindow::ChangedFiles;
+        self.commit = CommitForm::default();
     }
 
-    /// Move the commit message cursor one character to the right.
-    pub fn commit_message_move_right(&mut self) {
-        if self.commit_message_cursor >= self.commit_message.len() {
-            return;
-        }
-        let next_char_len = self.commit_message[self.commit_message_cursor..]
-            .chars()
-            .next()
-            .map_or(0, |c| c.len_utf8());
-        self.commit_message_cursor += next_char_len;
-    }
-
-    /// Move the commit message cursor up one line, preserving column.
-    pub fn commit_message_move_up(&mut self) {
-        let (line_idx, col) = self.commit_cursor_line_col();
-        if line_idx == 0 {
-            // Already on the first line; move to start of line.
-            self.commit_message_move_to_line_start();
-            return;
-        }
-        let lines: Vec<&str> = self.commit_message.split('\n').collect();
-        let target_line = lines[line_idx - 1];
-        let target_col = col.min(target_line.chars().count());
-        let start_of_target: usize = lines[..line_idx - 1].iter().map(|l| l.len() + 1).sum();
-        let col_bytes: usize = target_line
-            .chars()
-            .take(target_col)
-            .map(|c| c.len_utf8())
-            .sum();
-        self.commit_message_cursor = start_of_target + col_bytes;
-    }
-
-    /// Move the commit message cursor down one line, preserving column.
-    pub fn commit_message_move_down(&mut self) {
-        let (line_idx, col) = self.commit_cursor_line_col();
-        let lines: Vec<&str> = self.commit_message.split('\n').collect();
-        if line_idx + 1 >= lines.len() {
-            // Already on the last line; move to end of line.
-            self.commit_message_move_to_line_end();
-            return;
-        }
-        let target_line = lines[line_idx + 1];
-        let target_col = col.min(target_line.chars().count());
-        let start_of_target: usize = lines[..line_idx + 1].iter().map(|l| l.len() + 1).sum();
-        let col_bytes: usize = target_line
-            .chars()
-            .take(target_col)
-            .map(|c| c.len_utf8())
-            .sum();
-        self.commit_message_cursor = start_of_target + col_bytes;
-    }
-
-    /// Move the commit message cursor to the start of the current line.
-    pub fn commit_message_move_to_line_start(&mut self) {
-        let before = &self.commit_message[..self.commit_message_cursor];
-        let last_newline = before.rfind('\n').map_or(0, |i| i + 1);
-        self.commit_message_cursor = last_newline;
-    }
-
-    /// Move the commit message cursor to the end of the current line.
-    pub fn commit_message_move_to_line_end(&mut self) {
-        let rest = &self.commit_message[self.commit_message_cursor..];
-        let to_next_newline = rest.find('\n').unwrap_or(rest.len());
-        self.commit_message_cursor += to_next_newline;
+    /// The marked files, or all changed files if none are marked.
+    pub fn files_to_commit(&self) -> Vec<SvnFile> {
+        let mut files: Vec<SvnFile> = self
+            .file_list
+            .iter()
+            .filter(|f| self.selected_files.is_empty() || self.selected_files.contains(&f.path))
+            .cloned()
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        files
     }
 
     /// Persist the current commit message to disk as a draft so it survives
@@ -119,7 +77,7 @@ impl App {
     }
 
     fn save_commit_draft_to(&self, path: &Path) {
-        if self.commit_message.is_empty() {
+        if self.commit.message.is_empty() {
             self.clear_commit_draft_at(path);
             return;
         }
@@ -129,14 +87,14 @@ impl App {
                 return;
             }
         }
-        if let Err(e) = fs::write(path, &self.commit_message) {
+        if let Err(e) = fs::write(path, self.commit.message.text()) {
             warn!("Failed to save commit draft {:?}: {}", path, e);
         } else {
             info!("Saved commit draft to {:?}", path);
         }
     }
 
-    /// Load a previously saved commit draft from disk into `commit_message`,
+    /// Load a previously saved commit draft from disk into the message field,
     /// placing the cursor at the end.  Does nothing if no draft exists.
     pub fn load_commit_draft(&mut self) {
         self.load_commit_draft_from(&self.paths.commit_draft());
@@ -148,8 +106,7 @@ impl App {
         }
         match fs::read_to_string(path) {
             Ok(content) if !content.is_empty() => {
-                self.commit_message = content;
-                self.commit_message_cursor = self.commit_message.len();
+                self.commit.message.set(content);
                 info!("Loaded commit draft from {:?}", path);
             }
             Ok(_) => {}
@@ -172,24 +129,20 @@ impl App {
         }
     }
 
-    /// Run `svn commit` in the background with the current `commit_message`.
-    /// Commits the explicitly selected files, or all changed files if none are selected.
-    /// The popup closes at once. If the commit fails, the message and the marks
-    /// are kept, so that the user can open it again and retry.
+    /// Run `svn commit` on the marked files, or all if none are marked.
     pub fn do_commit(&mut self) {
-        let message = self.commit_message.trim().to_string();
+        self.commit_files(self.files_to_commit());
+    }
+
+    /// Run `svn commit` in the background with what the user filled in.
+    /// The window closes at once. If the commit fails, the message and the marks
+    /// are kept, so that the user can open it again and retry.
+    pub(super) fn commit_files(&mut self, files: Vec<SvnFile>) {
+        let message = self.commit.message.text().trim().to_string();
         if message.is_empty() {
             self.show_error("Write a commit message first");
             return;
         }
-
-        let mut files: Vec<SvnFile> = self
-            .file_list
-            .iter()
-            .filter(|f| self.selected_files.is_empty() || self.selected_files.contains(&f.path))
-            .cloned()
-            .collect();
-        files.sort_by(|a, b| a.path.cmp(&b.path));
         if files.is_empty() {
             self.show_error("There is nothing to commit");
             return;
@@ -201,10 +154,10 @@ impl App {
         // The message must survive a failed commit, even if the app is closed.
         self.save_commit_draft();
         self.active_window = ActiveWindow::ChangedFiles;
-        let username = self.commit_username.clone();
-        let password = self.commit_password.clone();
+        let username = self.commit.username.text().to_string();
+        let password = self.commit.password.text().to_string();
         self.start_action("Committing", move |svn| {
-            let result = commit_files(svn, &message, &username, &password, &files);
+            let result = run_commit(svn, &message, &username, &password, &files);
             Box::new(move |app| {
                 match result {
                     Ok(()) => {
@@ -225,16 +178,12 @@ impl App {
         info!("svn commit succeeded");
         self.selected_files.clear();
         self.save_selection();
-        self.commit_message.clear();
-        self.commit_message_cursor = 0;
-        self.commit_username.clear();
-        self.commit_password.clear();
-        self.commit_active_field = CommitField::Message;
+        self.commit = CommitForm::default();
         self.clear_commit_draft();
     }
 }
 
-fn commit_files(
+fn run_commit(
     svn: &Svn,
     message: &str,
     username: &str,
@@ -274,176 +223,26 @@ mod tests {
     use super::*;
     use crate::app::svn_file;
 
-    fn make_commit_app(msg: &str, cursor: usize) -> App {
-        let mut app = App::test_new();
-        app.commit_message = msg.to_string();
-        app.commit_message_cursor = cursor;
-        app
-    }
-
-    #[test]
-    fn test_cursor_insert_char_at_start() {
-        let mut app = make_commit_app("bc", 0);
-        app.commit_message_insert_char('a');
-        assert_eq!(app.commit_message, "abc");
-        assert_eq!(app.commit_message_cursor, 1);
-    }
-
-    #[test]
-    fn test_cursor_insert_char_at_end() {
-        let mut app = make_commit_app("ab", 2);
-        app.commit_message_insert_char('c');
-        assert_eq!(app.commit_message, "abc");
-        assert_eq!(app.commit_message_cursor, 3);
-    }
-
-    #[test]
-    fn test_cursor_insert_char_in_middle() {
-        let mut app = make_commit_app("ac", 1);
-        app.commit_message_insert_char('b');
-        assert_eq!(app.commit_message, "abc");
-        assert_eq!(app.commit_message_cursor, 2);
-    }
-
-    #[test]
-    fn test_cursor_delete_before_cursor_basic() {
-        let mut app = make_commit_app("abc", 3);
-        app.commit_message_delete_before_cursor();
-        assert_eq!(app.commit_message, "ab");
-        assert_eq!(app.commit_message_cursor, 2);
-    }
-
-    #[test]
-    fn test_cursor_delete_before_cursor_at_start_noop() {
-        let mut app = make_commit_app("abc", 0);
-        app.commit_message_delete_before_cursor();
-        assert_eq!(app.commit_message, "abc");
-        assert_eq!(app.commit_message_cursor, 0);
-    }
-
-    #[test]
-    fn test_cursor_delete_before_cursor_middle() {
-        let mut app = make_commit_app("abc", 2);
-        app.commit_message_delete_before_cursor();
-        assert_eq!(app.commit_message, "ac");
-        assert_eq!(app.commit_message_cursor, 1);
-    }
-
-    #[test]
-    fn test_cursor_move_left() {
-        let mut app = make_commit_app("hello", 5);
-        app.commit_message_move_left();
-        assert_eq!(app.commit_message_cursor, 4);
-        app.commit_message_move_left();
-        assert_eq!(app.commit_message_cursor, 3);
-    }
-
-    #[test]
-    fn test_cursor_move_left_at_start_noop() {
-        let mut app = make_commit_app("hello", 0);
-        app.commit_message_move_left();
-        assert_eq!(app.commit_message_cursor, 0);
-    }
-
-    #[test]
-    fn test_cursor_move_right() {
-        let mut app = make_commit_app("hello", 0);
-        app.commit_message_move_right();
-        assert_eq!(app.commit_message_cursor, 1);
-    }
-
-    #[test]
-    fn test_cursor_move_right_at_end_noop() {
-        let mut app = make_commit_app("hi", 2);
-        app.commit_message_move_right();
-        assert_eq!(app.commit_message_cursor, 2);
-    }
-
-    #[test]
-    fn test_cursor_line_col_single_line() {
-        let app = make_commit_app("hello", 3);
-        assert_eq!(app.commit_cursor_line_col(), (0, 3));
-    }
-
-    #[test]
-    fn test_cursor_line_col_multiline() {
-        // "line1\nline2" – cursor at byte 7, which is 'i' (the second char of "line2")
-        let msg = "line1\nline2";
-        let app = make_commit_app(msg, 7); // byte 7 = 'i' in "line2", one char after 'l'
-        assert_eq!(app.commit_cursor_line_col(), (1, 1));
-    }
-
-    #[test]
-    fn test_cursor_move_up() {
-        // "abc\nde" – cursor at end of second line (byte 6)
-        let msg = "abc\nde";
-        let mut app = make_commit_app(msg, 6);
-        assert_eq!(app.commit_cursor_line_col(), (1, 2));
-        app.commit_message_move_up();
-        // Should land at col 2 of "abc" → byte 2
-        assert_eq!(app.commit_message_cursor, 2);
-        assert_eq!(app.commit_cursor_line_col(), (0, 2));
-    }
-
-    #[test]
-    fn test_cursor_move_up_clips_to_shorter_line() {
-        // "ab\nlong line" – cursor at end of second line
-        let msg = "ab\nlong line";
-        let mut app = make_commit_app(msg, msg.len());
-        app.commit_message_move_up();
-        // "ab" is only 2 chars, so cursor clips to end of first line
-        assert_eq!(app.commit_cursor_line_col(), (0, 2));
-    }
-
-    #[test]
-    fn test_cursor_move_down() {
-        // "abc\nde" – cursor at byte 1 (col 1 of first line)
-        let msg = "abc\nde";
-        let mut app = make_commit_app(msg, 1);
-        app.commit_message_move_down();
-        // col 1 of "de" → byte 5
-        assert_eq!(app.commit_message_cursor, 5);
-        assert_eq!(app.commit_cursor_line_col(), (1, 1));
-    }
-
-    #[test]
-    fn test_cursor_move_to_line_start() {
-        let msg = "abc\ndef";
-        let mut app = make_commit_app(msg, 7); // end of "def"
-        app.commit_message_move_to_line_start();
-        assert_eq!(app.commit_message_cursor, 4); // start of "def"
-    }
-
-    #[test]
-    fn test_cursor_move_to_line_end() {
-        let msg = "abc\ndef";
-        let mut app = make_commit_app(msg, 4); // start of "def"
-        app.commit_message_move_to_line_end();
-        assert_eq!(app.commit_message_cursor, 7); // end of "def"
-    }
-
     #[test]
     fn test_save_and_load_commit_draft() {
         let tmp = tempfile::tempdir().unwrap();
         let draft = tmp.path().join("commit_draft.txt");
 
         let mut app = App::test_new();
-        app.commit_message = "my draft message".to_string();
-        app.commit_message_cursor = app.commit_message.len();
+        app.commit.message.set("my draft message");
         app.save_commit_draft_to(&draft);
 
         // A second app instance should load the draft.
         let mut app2 = App::test_new();
-        assert!(app2.commit_message.is_empty());
+        assert!(app2.commit.message.is_empty());
         app2.load_commit_draft_from(&draft);
-        assert_eq!(app2.commit_message, "my draft message");
-        assert_eq!(app2.commit_message_cursor, "my draft message".len());
+        assert_eq!(app2.commit.message.text(), "my draft message");
 
         // clear_commit_draft should remove the file.
         app2.clear_commit_draft_at(&draft);
         let mut app3 = App::test_new();
         app3.load_commit_draft_from(&draft);
-        assert!(app3.commit_message.is_empty());
+        assert!(app3.commit.message.is_empty());
     }
 
     #[test]
@@ -452,23 +251,23 @@ mod tests {
         let draft = tmp.path().join("commit_draft.txt");
 
         let mut app = App::test_new();
-        app.commit_message = "initial draft".to_string();
+        app.commit.message.set("initial draft");
         app.save_commit_draft_to(&draft);
         assert!(draft.exists());
 
         // Now clear and save again – should remove the draft file.
-        app.commit_message.clear();
+        app.commit.message.set("");
         app.save_commit_draft_to(&draft);
 
         let mut app2 = App::test_new();
         app2.load_commit_draft_from(&draft);
-        assert!(app2.commit_message.is_empty());
+        assert!(app2.commit.message.is_empty());
     }
 
     #[test]
     fn test_do_commit_empty_message_is_refused() {
         let mut app = App::test_new();
-        app.commit_message = "   ".to_string(); // only whitespace
+        app.commit.message.set("   "); // only whitespace
         app.file_list = vec![svn_file("M", "foo.rs")];
         app.do_commit();
         assert!(app.notice.as_ref().is_some_and(|n| n.is_error));
@@ -478,67 +277,10 @@ mod tests {
     #[test]
     fn test_do_commit_no_files_is_refused() {
         let mut app = App::test_new();
-        app.commit_message = "fix: something".to_string();
+        app.commit.message.set("fix: something");
         // file_list and selected_files are both empty.
         app.do_commit();
         assert!(app.notice.as_ref().is_some_and(|n| n.is_error));
         assert!(!app.jobs.any_running());
-    }
-
-    #[test]
-    fn test_cursor_insert_multibyte_char() {
-        // 'ñ' is 2 bytes in UTF-8.
-        let mut app = make_commit_app("bc", 0);
-        app.commit_message_insert_char('ñ');
-        assert_eq!(app.commit_message, "ñbc");
-        assert_eq!(app.commit_message_cursor, 'ñ'.len_utf8());
-    }
-
-    #[test]
-    fn test_cursor_delete_multibyte_char() {
-        let cursor = 'ñ'.len_utf8(); // 2 bytes
-        let mut app = make_commit_app("ñbc", cursor);
-        app.commit_message_delete_before_cursor();
-        assert_eq!(app.commit_message, "bc");
-        assert_eq!(app.commit_message_cursor, 0);
-    }
-
-    #[test]
-    fn test_cursor_move_left_multibyte_char() {
-        let cursor = 'ñ'.len_utf8();
-        let mut app = make_commit_app("ñ", cursor);
-        app.commit_message_move_left();
-        assert_eq!(app.commit_message_cursor, 0);
-    }
-
-    #[test]
-    fn test_cursor_move_right_multibyte_char() {
-        let mut app = make_commit_app("ñbc", 0);
-        app.commit_message_move_right();
-        assert_eq!(app.commit_message_cursor, 'ñ'.len_utf8());
-    }
-
-    #[test]
-    fn test_cursor_line_col_empty_message() {
-        let app = make_commit_app("", 0);
-        assert_eq!(app.commit_cursor_line_col(), (0, 0));
-    }
-
-    #[test]
-    fn test_cursor_move_down_on_last_line_goes_to_line_end() {
-        let msg = "abc\ndef";
-        // Cursor at 'd' (byte 5, inside the last line "def").
-        let mut app = make_commit_app(msg, 5);
-        app.commit_message_move_down();
-        // Already on last line → cursor moves to end of "def".
-        assert_eq!(app.commit_message_cursor, msg.len());
-    }
-
-    #[test]
-    fn test_cursor_move_up_on_first_line_goes_to_line_start() {
-        let mut app = make_commit_app("abc", 2);
-        app.commit_message_move_up();
-        // Already on first line → cursor moves to start of line.
-        assert_eq!(app.commit_message_cursor, 0);
     }
 }

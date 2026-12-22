@@ -6,8 +6,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
-use crate::app::App;
+use crate::app::{AfterEditing, App};
 use crate::keys::{Action, action_for};
+use crate::text::TextInput;
 use crate::types::{ActiveWindow, CommitField};
 
 /// Whether the app keeps running after a key press.
@@ -63,6 +64,7 @@ fn run(app: &mut App, action: Action) {
     let changes_something = matches!(
         action,
         Action::Commit
+            | Action::CommitWithEditor
             | Action::Discard
             | Action::Add
             | Action::Delete
@@ -100,13 +102,8 @@ fn run(app: &mut App, action: Action) {
         Action::ToggleMark => app.toggle_file_selection(),
         Action::ToggleAllMarks => app.toggle_all_marks(),
         Action::OpenFile => app.open_selected_file(),
-        Action::Commit => {
-            // Load any previously saved draft into the message field.
-            if app.commit_message.is_empty() {
-                app.load_commit_draft();
-            }
-            app.active_window = ActiveWindow::Commit;
-        }
+        Action::Commit => app.open_commit_window(),
+        Action::CommitWithEditor => app.commit_with_editor(),
         Action::Discard => app.svn_revert_marked(),
         Action::Add => app.svn_add_marked(),
         Action::Delete => app.svn_delete_marked(),
@@ -281,77 +278,99 @@ fn confirm_switch(app: &mut App, code: KeyCode) {
 }
 
 fn commit_popup(app: &mut App, key: KeyEvent) {
+    let field = app.commit.active_field;
     match key.code {
         KeyCode::Esc => {
-            // Save message as draft before discarding it.
-            app.save_commit_draft();
-            app.active_window = ActiveWindow::ChangedFiles;
-            app.commit_message.clear();
-            app.commit_message_cursor = 0;
-            app.commit_username.clear();
-            app.commit_password.clear();
-            app.commit_active_field = CommitField::Message;
             log::debug!("Commit cancelled");
+            app.cancel_commit();
         }
         // Ctrl+S submits from any field. So does Ctrl+Enter, but many terminals
         // send that as a plain Enter.
-        KeyCode::Char('s') | KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            log::info!("User confirmed commit");
-            app.do_commit();
+        KeyCode::Char('s') | KeyCode::Enter if is_shortcut(key) => app.do_commit(),
+        KeyCode::Char('o') if is_shortcut(key) => {
+            app.edit_commit_message(AfterEditing::OpenCommitWindow);
         }
-        // Other Ctrl shortcuts are not text.
-        KeyCode::Char(_) if is_shortcut(key) => {}
         KeyCode::Tab => {
-            app.commit_active_field = match app.commit_active_field {
+            app.commit.active_field = match field {
                 CommitField::Message => CommitField::Username,
                 CommitField::Username => CommitField::Password,
                 CommitField::Password => CommitField::Message,
             };
         }
         KeyCode::BackTab => {
-            app.commit_active_field = match app.commit_active_field {
+            app.commit.active_field = match field {
                 CommitField::Message => CommitField::Password,
                 CommitField::Username => CommitField::Message,
                 CommitField::Password => CommitField::Username,
             };
         }
-        code => match app.commit_active_field {
-            CommitField::Message => commit_message_field(app, code),
-            CommitField::Username => match code {
-                KeyCode::Enter => app.commit_active_field = CommitField::Password,
-                KeyCode::Backspace => {
-                    app.commit_username.pop();
-                }
-                KeyCode::Char(c) => app.commit_username.push(c),
-                _ => {}
-            },
-            CommitField::Password => match code {
-                KeyCode::Enter => {
-                    log::info!("User confirmed commit (Enter on password)");
-                    app.do_commit();
-                }
-                KeyCode::Backspace => {
-                    app.commit_password.pop();
-                }
-                KeyCode::Char(c) => app.commit_password.push(c),
-                _ => {}
-            },
+        KeyCode::Enter => match field {
+            CommitField::Message => app.commit.message.insert("\n"),
+            CommitField::Username => app.commit.active_field = CommitField::Password,
+            CommitField::Password => app.do_commit(),
         },
+        _ => edit_text(app.commit.active_input(), key),
     }
 }
 
-fn commit_message_field(app: &mut App, code: KeyCode) {
-    match code {
-        KeyCode::Enter => app.commit_message_insert_char('\n'),
-        KeyCode::Backspace => app.commit_message_delete_before_cursor(),
-        KeyCode::Left => app.commit_message_move_left(),
-        KeyCode::Right => app.commit_message_move_right(),
-        KeyCode::Up => app.commit_message_move_up(),
-        KeyCode::Down => app.commit_message_move_down(),
-        KeyCode::Home => app.commit_message_move_to_line_start(),
-        KeyCode::End => app.commit_message_move_to_line_end(),
-        KeyCode::Char(c) => app.commit_message_insert_char(c),
+/// The editing keys that shells and many text fields have in common.
+fn edit_text(input: &mut TextInput, key: KeyEvent) {
+    let ctrl = is_shortcut(key);
+    let alt =
+        key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Left if ctrl || alt => input.move_word_left(),
+        KeyCode::Right if ctrl || alt => input.move_word_right(),
+        KeyCode::Home if ctrl => input.move_to_start(),
+        KeyCode::End if ctrl => input.move_to_end(),
+        KeyCode::Backspace if ctrl || alt => input.delete_word_left(),
+        KeyCode::Delete if ctrl || alt => input.delete_word_right(),
+        KeyCode::Left => input.move_left(),
+        KeyCode::Right => input.move_right(),
+        KeyCode::Up => input.move_up(),
+        KeyCode::Down => input.move_down(),
+        KeyCode::Home => input.move_to_line_start(),
+        KeyCode::End => input.move_to_line_end(),
+        KeyCode::Backspace => input.delete_left(),
+        KeyCode::Delete => input.delete_right(),
+        KeyCode::Char(c) if ctrl => match c {
+            'a' => input.move_to_line_start(),
+            'e' => input.move_to_line_end(),
+            'w' => input.delete_word_left(),
+            'u' => input.delete_to_line_start(),
+            'k' => input.delete_to_line_end(),
+            'd' => input.delete_right(),
+            // What some terminals send for Backspace.
+            'h' => input.delete_left(),
+            'z' => input.undo(),
+            'y' => input.redo(),
+            _ => {}
+        },
+        KeyCode::Char(c) if alt => match c {
+            'b' => input.move_word_left(),
+            'f' => input.move_word_right(),
+            'd' => input.delete_word_right(),
+            _ => {}
+        },
+        KeyCode::Char(c) => input.insert(&c.to_string()),
         _ => {}
+    }
+}
+
+/// Text pasted into the terminal. In the panels it is ignored, because there
+/// every character would be a command.
+pub fn handle_paste(app: &mut App, text: &str) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.replace('\t', "    ");
+    let first_line = text.lines().next().unwrap_or_default();
+    if app.active_window == ActiveWindow::Commit {
+        let is_message = app.commit.active_field == CommitField::Message;
+        let pasted = if is_message { &text } else { first_line };
+        app.commit.active_input().insert(pasted);
+    } else if let Some(number) = &mut app.revision_prompt {
+        number.extend(first_line.chars().filter(char::is_ascii_digit));
+    } else if app.is_typing_search() {
+        app.edit_search(|search| search.push_str(first_line));
     }
 }
 
@@ -386,7 +405,7 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('q')), Flow::Quit);
         app.active_window = ActiveWindow::Commit;
         assert_eq!(press(&mut app, KeyCode::Char('q')), Flow::Continue);
-        assert_eq!(app.commit_message, "q");
+        assert_eq!(app.commit.message.text(), "q");
     }
 
     #[test]
@@ -409,9 +428,9 @@ mod tests {
         press(&mut app, KeyCode::Char('u'));
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('p'));
-        assert_eq!(app.commit_message, "m\n");
-        assert_eq!(app.commit_username, "u");
-        assert_eq!(app.commit_password, "p");
+        assert_eq!(app.commit.message.text(), "m\n");
+        assert_eq!(app.commit.username.text(), "u");
+        assert_eq!(app.commit.password.text(), "p");
     }
 
     #[test]
@@ -453,5 +472,37 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('q')), Flow::Continue);
         assert_eq!(press(&mut app, KeyCode::Char('q')), Flow::Quit);
         app.settle();
+    }
+
+    #[test]
+    fn test_commit_popup_shortcuts() {
+        let mut app = App::test_new();
+        app.active_window = ActiveWindow::Commit;
+        app.commit.message.set("fix the bug");
+        let ctrl = |app: &mut App, c| {
+            handle_key(app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+        };
+        ctrl(&mut app, 'w');
+        assert_eq!(app.commit.message.text(), "fix the ");
+        ctrl(&mut app, 'z');
+        assert_eq!(app.commit.message.text(), "fix the bug");
+        // Unknown shortcuts are not text, but AltGr characters are.
+        ctrl(&mut app, 'x');
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('@'), alt_gr));
+        assert_eq!(app.commit.message.text(), "fix the bug@");
+    }
+
+    #[test]
+    fn test_paste() {
+        let mut app = App::test_new();
+        handle_paste(&mut app, "dq");
+        assert_eq!(app.active_window, ActiveWindow::ChangedFiles);
+        app.active_window = ActiveWindow::Commit;
+        handle_paste(&mut app, "one\r\ntwo\rthree");
+        assert_eq!(app.commit.message.text(), "one\ntwo\nthree");
+        app.commit.active_field = CommitField::Password;
+        handle_paste(&mut app, "secret\n");
+        assert_eq!(app.commit.password.text(), "secret");
     }
 }

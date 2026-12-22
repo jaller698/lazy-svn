@@ -80,6 +80,7 @@ The keys follow [lazygit](https://github.com/jesseduffield/lazygit) where it has
 | `Space` / `a` | Files | Mark a file or folder / mark everything |
 | `Enter` | Files | Go to the diff of a file, or fold a folder |
 | `c` | Files | Commit marked files, or everything if none are marked. `Ctrl+S` sends it |
+| `C` | Files | Commit, writing the message in Neovim. Saving and closing it commits |
 | `d` | Files | Discard the changes in the file or folder under the cursor |
 | `A` | Files | Add marked files to SVN, or all unversioned files if none are marked |
 | `D` / `z` | Files | Delete from SVN / undo the last delete |
@@ -95,6 +96,21 @@ The keys follow [lazygit](https://github.com/jesseduffield/lazygit) where it has
 | `o` | Diff, files in a revision | Open the diff in Neovim |
 
 A revision opens in its own tab, with a list of the changed files. There, `Tab` and `Shift+Tab` go to the next and previous file, `Enter` opens the file under the cursor in the list, and `q` closes the tab. Binary files are left out.
+
+The commit window has the usual editing keys:
+
+| Key | Action |
+|-----|--------|
+| `Ctrl+S` | Commit |
+| `Ctrl+O` | Continue in Neovim. Saving and closing it brings the message back |
+| `Ctrl+←` / `Ctrl+→` | Previous / next word |
+| `Ctrl+A` / `Ctrl+E`, `Home` / `End` | Start / end of the line |
+| `Ctrl+W`, `Ctrl+U`, `Ctrl+K` | Delete the word, or to the start or end of the line |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Tab` | Next field |
+| `Esc` | Close, keeping the message as a draft |
+
+Outside Neovim, `C` and `Ctrl+O` use the editor in `$SVN_EDITOR`, `$VISUAL` or `$EDITOR`.
 
 The mouse works too: click a panel or a row, and scroll with the wheel.
 

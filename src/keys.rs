@@ -37,6 +37,7 @@ pub enum Action {
     ToggleAllMarks,
     OpenFile,
     Commit,
+    CommitWithEditor,
     Discard,
     Add,
     Delete,
@@ -242,6 +243,12 @@ const FILES: &[Binding] = &[
         Action::Commit,
         "Commit",
         "Commit the marked files, or all if none are marked",
+    ),
+    bind(
+        &[key('C')],
+        Action::CommitWithEditor,
+        "",
+        "Commit, writing the message in Neovim or your editor",
     ),
     bind(
         &[key('d')],

@@ -1,6 +1,7 @@
 /// Which field the cursor is in when the commit popup is open.
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
 pub enum CommitField {
+    #[default]
     Message,
     Username,
     Password,

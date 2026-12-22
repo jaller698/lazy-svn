@@ -200,7 +200,7 @@ fn names_with_at_sign_can_be_added_committed_and_deleted() {
     let sandbox = Sandbox::new();
     sandbox.write("icon@2x.png", "png\n");
     let mut app = sandbox.open();
-    app.commit_message = "add icon".into();
+    app.commit.message.set("add icon");
     assert!(commit(&mut app), "{:?}", app.notice);
     assert!(sandbox.status().is_empty());
 
@@ -221,7 +221,7 @@ fn commit_adds_unversioned_and_removes_missing_files() {
     fs::remove_file(sandbox.path("a.txt")).unwrap();
     let mut app = sandbox.open();
     app.active_window = ActiveWindow::Commit;
-    app.commit_message = "both".into();
+    app.commit.message.set("both");
     assert!(commit(&mut app), "{:?}", app.notice);
     assert_eq!(app.active_window, ActiveWindow::ChangedFiles);
     let files = sandbox.svn(&["list", &sandbox.url("trunk")]);
@@ -240,11 +240,11 @@ fn failed_commit_shows_the_reason_and_keeps_the_message() {
     sandbox.write("n.txt", "n\n");
     let mut app = sandbox.open();
     app.active_window = ActiveWindow::Commit;
-    app.commit_message = "msg".into();
+    app.commit.message.set("msg");
 
     assert!(!commit(&mut app));
     assert!(error(&app).contains("ticket number missing"));
-    assert_eq!(app.commit_message, "msg");
+    assert_eq!(app.commit.message.text(), "msg");
 
     // The first try already added the file. That must not break the second.
     fs::remove_file(&hook).unwrap();
@@ -274,7 +274,7 @@ fn diff_is_cleared_when_its_file_is_committed() {
     let sandbox = Sandbox::new();
     sandbox.write("a.txt", "edited\n");
     let mut app = sandbox.open();
-    app.commit_message = "msg".into();
+    app.commit.message.set("msg");
     assert!(commit(&mut app), "{:?}", app.notice);
     assert!(app.current_diff.is_empty());
 }

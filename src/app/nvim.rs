@@ -12,12 +12,12 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Returns the connected Neovim server address from the environment.
-fn nvim_server_address() -> Option<String> {
+pub(super) fn nvim_server_address() -> Option<String> {
     std::env::var("NVIM").ok().filter(|value| !value.is_empty())
 }
 
 /// Escape a string for single-quoted Vimscript string literal usage.
-fn vim_single_quote(value: &str) -> String {
+pub(super) fn vim_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
@@ -70,18 +70,18 @@ fn working_copy_sides(svn: &Svn, path: &str, status: &str) -> (String, String) {
 }
 
 /// Run a Vimscript expression in the Neovim instance at `server`.
-fn run_in_nvim(server: &str, expression: &str) -> Result<(), String> {
+pub(super) fn run_in_nvim(server: &str, expression: &str) -> Result<(), String> {
     let output = Command::new("nvim")
         .args(["--server", server, "--remote-expr", expression])
         .output()
         .map_err(|e| format!("Could not run nvim: {e}"))?;
     if output.status.success() {
-        info!("Opened a diff in Neovim");
+        info!("Opened a file in Neovim");
         Ok(())
     } else {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
         error!("Neovim failed on {expression}: {message}");
-        Err(format!("Neovim could not open the diff: {message}"))
+        Err(format!("Neovim could not open the file: {message}"))
     }
 }
 

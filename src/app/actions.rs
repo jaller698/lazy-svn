@@ -32,6 +32,11 @@ impl App {
     /// Ask to quit. Returns true if the app can close now. While an action is
     /// running, only a second request closes it.
     pub fn request_quit(&mut self) -> bool {
+        if self.jobs.is_running(Slot::Editor) && !self.quit_confirmed {
+            self.quit_confirmed = true;
+            self.show_error("Your commit message is still open in Neovim. Press q again to quit");
+            return false;
+        }
         if self.quit_when_done || !self.jobs.is_running(Slot::Action) {
             return true;
         }

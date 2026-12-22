@@ -211,6 +211,67 @@ function M.open_revision(dir, revision)
 	return 1
 end
 
+--- Open a commit message in a window on top of lazySVN. When it is closed, a
+--- file next to it tells lazySVN whether the message was saved.
+--- This is called from the Rust binary via `nvim --remote-expr`.
+---@param path string
+---@param commits boolean Whether lazySVN commits right after saving
+---@return integer
+function M.open_message(path, commits)
+	vim.schedule(function()
+		local previous_win = vim.api.nvim_get_current_win()
+		local width = math.max(math.min(vim.o.columns - 10, 100), 20)
+		local height = math.max(vim.o.lines - 10, 5)
+		local win = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), true, {
+			relative = "editor",
+			width = width,
+			height = height,
+			col = math.floor((vim.o.columns - width) / 2),
+			row = math.max(math.floor((vim.o.lines - height) / 2) - 1, 0),
+			border = "rounded",
+			-- Above the window of lazySVN, which may float too.
+			zindex = 60,
+		})
+		vim.cmd("stopinsert")
+		vim.cmd("noswapfile edit " .. vim.fn.fnameescape(path))
+		local buf = vim.api.nvim_get_current_buf()
+		vim.bo[buf].bufhidden = "wipe"
+		vim.bo[buf].buflisted = false
+		vim.bo[buf].filetype = "svn"
+		if commits then
+			vim.wo[win].winbar = "Commit message   :wq commits, :q! cancels"
+		else
+			vim.wo[win].winbar = "Commit message   :wq goes back to lazySVN, :q! drops your edits"
+		end
+
+		local result = "cancelled"
+		vim.api.nvim_create_autocmd("BufWritePost", {
+			buffer = buf,
+			callback = function()
+				result = "saved"
+			end,
+		})
+		vim.api.nvim_create_autocmd("BufWipeout", {
+			buffer = buf,
+			once = true,
+			callback = function()
+				vim.fn.writefile({ result }, vim.fn.fnamemodify(path, ":r") .. ".closed")
+				-- Go back to lazySVN, ready to type.
+				vim.schedule(function()
+					if vim.api.nvim_win_is_valid(previous_win) then
+						vim.api.nvim_set_current_win(previous_win)
+						if vim.bo.buftype == "terminal" then
+							vim.cmd("startinsert")
+						end
+					end
+				end)
+			end,
+		})
+	end)
+
+	return 1
+end
+
 --- Setup the plugin.
 --- Creates the `:LazySVN` user command.
 ---@param opts? table

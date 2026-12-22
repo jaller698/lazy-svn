@@ -10,6 +10,7 @@ use ratatui::{
 
 use crate::app::App;
 use crate::keys::help_sections;
+use crate::text::TextInput;
 use crate::types::CommitField;
 
 /// How many paths a confirmation popup lists before it says "and N more".
@@ -196,128 +197,134 @@ pub fn confirm_switch(f: &mut Frame, app: &App) {
     f.render_widget(popup, area);
 }
 
-pub fn commit(f: &mut Frame, app: &App) {
-    let area = centered_rect(65, 55, f.area());
+/// The most files to list below the commit message.
+const MAX_COMMIT_FILES: usize = 6;
+
+pub fn commit(f: &mut Frame, app: &mut App) {
+    let area = centered_rect(70, 80, f.area());
     f.render_widget(Clear, area);
 
-    let selected_count = app.selected_files.len();
-    let scope_hint = if selected_count == 0 {
-        format!("Committing all {} changed file(s)", app.file_list.len())
+    let files = app.files_to_commit();
+    let title = if app.selected_files.is_empty() {
+        format!(" Commit all {} changed file(s) ", files.len())
     } else {
-        format!("Committing {} selected file(s)", selected_count)
+        format!(" Commit {} marked file(s) ", files.len())
     };
+    let block = popup_block(&title, Color::Yellow);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
 
-    // Styles for active vs inactive field labels.
-    let active_label = Style::default()
-        .fg(Color::Yellow)
-        .add_modifier(Modifier::BOLD);
-    let inactive_label = Style::default().fg(Color::DarkGray);
-    let value_style = Style::default().fg(Color::White);
-    let hint_style = Style::default().fg(Color::DarkGray);
-    let warn_style = Style::default().fg(Color::Red);
-
-    // Helper: cursor suffix shown only when a field is active.
-    let cur = |field: &CommitField| -> &str {
-        if *field == app.commit_active_field {
-            "_"
-        } else {
-            ""
-        }
-    };
-
-    // ── Message field ───────────────────────────────────────────────
-    let msg_label_style = if app.commit_active_field == CommitField::Message {
-        active_label
-    } else {
-        inactive_label
-    };
-    let is_msg_active = app.commit_active_field == CommitField::Message;
-    let mut msg_lines: Vec<Line> = vec![Line::from(Span::styled("Message:", msg_label_style))];
-    if app.commit_message.trim().is_empty() {
-        msg_lines.push(Line::from(vec![
-            Span::styled(if is_msg_active { "_" } else { "" }, value_style),
-            Span::styled("  (required)", warn_style),
-        ]));
-    } else {
-        // Determine cursor position (line, col) for rendering.
-        let (cursor_line, cursor_col) = app.commit_cursor_line_col();
-        let raw_lines: Vec<&str> = app.commit_message.split('\n').collect();
-        for (i, raw) in raw_lines.iter().enumerate() {
-            if is_msg_active && i == cursor_line {
-                // Split this line into before-cursor, cursor-char/marker, after-cursor.
-                let mut chars = raw.chars();
-                let before: String = chars.by_ref().take(cursor_col).collect();
-                // The remaining iterator starts at the cursor position.
-                let cursor_char = match chars.next() {
-                    Some(c) => c.to_string(),
-                    // Cursor is at end of line – show a block marker.
-                    None => "_".to_string(),
-                };
-                let after_cursor: String = chars.collect();
-                msg_lines.push(Line::from(vec![
-                    Span::styled(before, value_style),
-                    Span::styled(
-                        cursor_char,
-                        Style::default().fg(Color::Black).bg(Color::White),
-                    ),
-                    Span::styled(after_cursor, value_style),
-                ]));
-            } else {
-                msg_lines.push(Line::from(Span::styled(*raw, value_style)));
-            }
-        }
+    // The files give way first when there is little room.
+    let mut files_height = files.len().min(MAX_COMMIT_FILES + 1) as u16 + 1;
+    if inner.height < files_height + 9 {
+        files_height = 0;
     }
+    let [message, username, password, files_area, hints] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(files_height),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
 
-    // ── Username field ──────────────────────────────────────────────
-    let user_label_style = if app.commit_active_field == CommitField::Username {
-        active_label
+    let active = app.commit.active_field;
+    message_field(f, &mut app.commit.message, active, message);
+    let name = "Username (optional): ";
+    let is_active = active == CommitField::Username;
+    line_field(f, name, &app.commit.username, false, is_active, username);
+    let name = "Password (optional): ";
+    let is_active = active == CommitField::Password;
+    line_field(f, name, &app.commit.password, true, is_active, password);
+
+    let mut lines = vec![Line::from("")];
+    lines.extend(files.iter().take(MAX_COMMIT_FILES).map(|file| {
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", file.status),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::raw(file.path.clone()),
+        ])
+    }));
+    if files.len() > MAX_COMMIT_FILES {
+        let more = format!(" … and {} more", files.len() - MAX_COMMIT_FILES);
+        lines.push(Line::styled(more, hint_style()));
+    }
+    f.render_widget(Paragraph::new(lines), files_area);
+
+    let hint = "Commit: Ctrl+S | Open in editor: Ctrl+O | Next field: Tab | Cancel: Esc";
+    f.render_widget(
+        Paragraph::new(Line::styled(hint, Style::default().fg(Color::Blue))),
+        hints,
+    );
+}
+
+fn field_color(is_active: bool) -> Color {
+    if is_active {
+        Color::Yellow
     } else {
-        inactive_label
-    };
-    let user_line = Line::from(vec![
-        Span::styled("Username (optional): ", user_label_style),
-        Span::styled(app.commit_username.clone(), value_style),
-        Span::styled(cur(&CommitField::Username), value_style),
-    ]);
+        Color::DarkGray
+    }
+}
 
-    // ── Password field ──────────────────────────────────────────────
-    let pass_label_style = if app.commit_active_field == CommitField::Password {
-        active_label
+/// The commit message in a box, scrolled so that the cursor is visible.
+fn message_field(f: &mut Frame, input: &mut TextInput, active: CommitField, area: Rect) {
+    let is_active = active == CommitField::Message;
+    let block = popup_block(" Message ", field_color(is_active));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    // One column less, so that the cursor fits after the last character.
+    input.width = inner.width.saturating_sub(1).max(1) as usize;
+    let height = inner.height.max(1) as usize;
+    let (row, column) = input.cursor_position();
+    let rows = input.rows();
+    let last_start = rows.len().saturating_sub(height);
+    input.scroll = input.scroll.clamp((row + 1).saturating_sub(height), row);
+    input.scroll = input.scroll.min(last_start);
+
+    let lines: Vec<Line> = rows
+        .iter()
+        .skip(input.scroll)
+        .take(height)
+        .map(|range| Line::from(input.text()[range.clone()].replace('\t', " ")))
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    if is_active {
+        // Spaces at the end of a wrapped row can go past the edge.
+        let x = (column as u16).min(inner.width.saturating_sub(1));
+        f.set_cursor_position((inner.x + x, inner.y + (row - input.scroll) as u16));
+    }
+}
+
+/// A field of one line, with its name in front.
+fn line_field(
+    f: &mut Frame,
+    name: &str,
+    input: &TextInput,
+    is_secret: bool,
+    is_active: bool,
+    area: Rect,
+) {
+    let [name_area, area] =
+        Layout::horizontal([Constraint::Length(name.len() as u16), Constraint::Min(0)]).areas(area);
+    let style = Style::default().fg(field_color(is_active));
+    f.render_widget(Line::styled(name.to_string(), style), name_area);
+
+    let (text, column) = if is_secret {
+        let count = |text: &str| text.chars().count();
+        let before = count(&input.text()[..input.cursor()]);
+        ("*".repeat(count(input.text())), before)
     } else {
-        inactive_label
+        (input.text().to_string(), input.cursor_position().1)
     };
-    let masked = "*".repeat(app.commit_password.len());
-    let pass_line = Line::from(vec![
-        Span::styled("Password (optional): ", pass_label_style),
-        Span::styled(masked, value_style),
-        Span::styled(cur(&CommitField::Password), value_style),
-    ]);
-
-    // ── Assemble all lines ──────────────────────────────────────────
-    let mut popup_lines: Vec<Line> = vec![
-        Line::from(Span::styled(scope_hint, Style::default().fg(Color::Cyan))),
-        Line::from(""),
-    ];
-    popup_lines.extend(msg_lines);
-    popup_lines.push(Line::from(""));
-    popup_lines.push(user_line);
-    popup_lines.push(pass_line);
-    popup_lines.push(Line::from(""));
-    popup_lines.push(Line::from(Span::styled(
-        "[Ctrl+S] commit  [Tab] next field  [Esc] cancel",
-        hint_style,
-    )));
-
-    let popup = Paragraph::new(popup_lines)
-        .block(
-            Block::default()
-                .title(" Commit ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow)),
-        )
-        .wrap(Wrap { trim: false });
-
-    f.render_widget(popup, area);
+    // Scroll sideways if the cursor would be outside.
+    let scroll = (column as u16 + 1).saturating_sub(area.width);
+    f.render_widget(Paragraph::new(text).scroll((0, scroll)), area);
+    if is_active {
+        f.set_cursor_position((area.x + column as u16 - scroll, area.y));
+    }
 }
 
 /// All keys, starting with those of the panel in focus.

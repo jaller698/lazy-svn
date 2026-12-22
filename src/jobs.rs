@@ -27,6 +27,8 @@ pub enum Slot {
     Diff,
     RevisionFiles,
     Neovim,
+    /// Waiting for the commit message that is open in Neovim.
+    Editor,
 }
 
 /// Everything the main loop reacts to.
