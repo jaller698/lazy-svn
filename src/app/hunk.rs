@@ -28,6 +28,22 @@ impl App {
             .last()
     }
 
+    /// The line in the file where the first change of the current hunk is.
+    pub(super) fn current_change_line(&self) -> Option<usize> {
+        let (_, start) = self.current_hunk()?;
+        let header = self.current_diff[start].to_string();
+        // Such as `@@ -10,7 +12,9 @@`.
+        let new_side = header
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix('+'))?;
+        let first: usize = new_side.split(',').next()?.parse().ok()?;
+        let unchanged = self.current_diff[start + 1..]
+            .iter()
+            .take_while(|line| line.to_string().starts_with(' '))
+            .count();
+        Some((first + unchanged).max(1))
+    }
+
     /// Prepare to revert the current hunk, and ask the user to confirm.
     pub fn revert_current_hunk(&mut self) {
         let Some(path) = self.current_diff_file().map(str::to_string) else {
@@ -187,6 +203,19 @@ fn parse_range(range: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_current_change_line() {
+        let mut app = App::test_new();
+        app.current_diff = App::style_diff_output(
+            "@@ -1,3 +1,4 @@\n+new\n a\n@@ -10,3 +11,3 @@\n x\n y\n-old\n+new\n",
+        );
+        assert_eq!(app.current_change_line(), Some(1));
+        app.diff_scroll = 3;
+        assert_eq!(app.current_change_line(), Some(13));
+        app.current_diff.clear();
+        assert_eq!(app.current_change_line(), None);
+    }
 
     const DIFF: &[u8] = b"Index: f\n\
         ===\n\

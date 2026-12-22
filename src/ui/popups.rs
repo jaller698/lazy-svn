@@ -59,7 +59,7 @@ pub fn confirm_delete(f: &mut Frame, app: &App) {
     confirm_paths(
         f,
         " Confirm Delete ",
-        "delete",
+        &format!("About to delete {} item(s):", app.delete_targets.len()),
         &app.delete_targets,
         Color::Red,
     );
@@ -69,20 +69,57 @@ pub fn confirm_revert(f: &mut Frame, app: &App) {
     confirm_paths(
         f,
         " Confirm Discard ",
-        "discard the changes in",
+        &format!(
+            "About to discard the changes in {} item(s):",
+            app.revert_targets.len()
+        ),
         &app.revert_targets,
         Color::Yellow,
     );
 }
 
-/// Ask whether to run `action` on `paths`.
-fn confirm_paths(f: &mut Frame, title: &str, action: &str, paths: &[String], color: Color) {
+pub fn confirm_resolve(f: &mut Frame, app: &App) {
+    confirm_paths(
+        f,
+        " Confirm Resolve ",
+        "There are still conflict markers (<<<<<<<). Mark as resolved anyway?",
+        &app.resolve_targets,
+        Color::Yellow,
+    );
+}
+
+pub fn confirm_clean_up(f: &mut Frame) {
+    let area = centered_rect(55, 40, f.area());
+    f.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Clean up the working copy?",
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(""),
+        Line::from(
+            "This runs svn cleanup, which removes the locks that an interrupted SVN command \
+             left behind. Your changes stay.",
+        ),
+        Line::from(""),
+        Line::from("Only do this when no other SVN program is using this working copy."),
+        Line::from(""),
+        confirm_hint(),
+    ];
+    let popup = Paragraph::new(lines)
+        .block(popup_block(" Confirm Clean Up ", Color::Yellow))
+        .wrap(Wrap { trim: false });
+    f.render_widget(popup, area);
+}
+
+/// Ask `question` about `paths`.
+fn confirm_paths(f: &mut Frame, title: &str, question: &str, paths: &[String], color: Color) {
     let area = centered_rect(55, 40, f.area());
     f.render_widget(Clear, area);
 
     let mut lines: Vec<Line> = vec![
         Line::from(Span::styled(
-            format!("About to {} {} item(s):", action, paths.len()),
+            question.to_string(),
             Style::default().fg(color),
         )),
         Line::from(""),

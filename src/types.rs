@@ -27,12 +27,48 @@ pub enum ActiveWindow {
     ConfirmSwitch,
     /// Asks whether to ignore a file; waits for y/n confirmation.
     ConfirmIgnore,
+    /// Asks whether to mark files as resolved that still have conflict
+    /// markers; waits for y/n confirmation.
+    ConfirmResolve,
+    /// Asks whether to run `svn cleanup`; waits for y/n confirmation.
+    ConfirmCleanUp,
 }
 
 #[derive(Debug, Clone)]
 pub struct SvnFile {
+    /// SVN status character. This is `C` for every kind of conflict.
     pub status: String,
     pub path: String,
+}
+
+/// A file or folder for SVN to look up, by its path or URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub path: String,
+    /// The revision that `path` is from. It may since have been moved or
+    /// deleted. Without this, it is the newest one, or the working copy.
+    pub peg: Option<String>,
+}
+
+impl Target {
+    pub fn new(path: impl Into<String>) -> Target {
+        Target {
+            path: path.into(),
+            peg: None,
+        }
+    }
+
+    pub fn at(path: impl Into<String>, revision: impl ToString) -> Target {
+        Target {
+            path: path.into(),
+            peg: Some(revision.to_string()),
+        }
+    }
+
+    /// The name without the folders.
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
 }
 
 /// A row in the Branches panel: trunk or one of the branches.

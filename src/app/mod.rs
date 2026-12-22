@@ -5,10 +5,12 @@
 mod actions;
 mod branches;
 mod commit;
+mod conflicts;
 mod cursor;
 mod diff;
 mod editor;
 mod files;
+mod history;
 mod hunk;
 mod ignore;
 mod nvim;
@@ -21,7 +23,9 @@ mod trash;
 use crate::jobs::{Jobs, Slot};
 use crate::paths::Paths;
 use crate::svn::Svn;
-use crate::types::{ActiveWindow, Branch, FileTreeNode, SvnFile, SvnRevision, SvnRevisionFile};
+use crate::types::{
+    ActiveWindow, Branch, FileTreeNode, SvnFile, SvnRevision, SvnRevisionFile, Target,
+};
 use ratatui::text::Line;
 use ratatui::widgets::ListState;
 use std::collections::HashSet;
@@ -31,6 +35,7 @@ use std::time::{Duration, Instant};
 pub use commit::CommitForm;
 pub use cursor::PanelAreas;
 pub use editor::{AfterEditing, EditorRequest};
+pub use history::History;
 use hunk::HunkTarget;
 pub use search::Search;
 use trash::Trash;
@@ -41,6 +46,10 @@ const REVISION_LOAD_BATCH_SIZE: usize = 50;
 const FILES_INTERVAL: Duration = Duration::from_secs(10);
 /// How often to ask the server for new revisions, as in lazygit.
 const LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// SVN's errors for a working copy that is locked, or where a command was
+/// interrupted halfway.
+const NEEDS_CLEANUP: [&str; 2] = ["E155004", "E155037"];
 
 /// A message at the bottom of the screen.
 #[derive(Debug, PartialEq, Clone)]
@@ -61,8 +70,13 @@ pub enum DiffSource {
     /// One file in a revision.
     RevisionFile {
         revision: String,
-        path: String,
-        status: String,
+        target: Target,
+    },
+    /// The last change to every line of a file. Without a revision, it is the
+    /// file in the working copy.
+    Blame {
+        target: Target,
+        revision: Option<String>,
     },
 }
 
@@ -72,8 +86,8 @@ pub struct App {
     pub jobs: Jobs,
     pub notice: Option<Notice>,
     pub active_window: ActiveWindow,
-    /// Window that was active before the help popup was opened; used to
-    /// restore focus when help is closed.
+    /// The panel to go back to from the help and other popups that can open
+    /// from several panels.
     pub prev_window: Option<ActiveWindow>,
     /// The first visible line of the help.
     pub help_scroll: usize,
@@ -105,6 +119,8 @@ pub struct App {
     pub revision_log_limit: usize,
     /// The revision the log starts at, if that is not the newest.
     pub log_from: Option<String>,
+    /// The file that the log is limited to, if any.
+    pub history: Option<History>,
     /// The number being typed, while the user is asked for a revision.
     pub revision_prompt: Option<String>,
     pub revision_list_state: ListState,
@@ -132,6 +148,8 @@ pub struct App {
     pub delete_targets: Vec<String>,
     /// Targets pending y/n confirmation before `svn revert` runs.
     pub revert_targets: Vec<String>,
+    /// Conflicts pending y/n confirmation before `svn resolve` runs.
+    pub resolve_targets: Vec<String>,
     /// The hunk pending y/n confirmation before it is reverted.
     pub hunk_target: Option<HunkTarget>,
     /// The branch pending y/n confirmation before `svn switch` runs.
@@ -187,6 +205,7 @@ impl App {
             revision_list: Vec::new(),
             revision_log_limit: REVISION_LOAD_BATCH_SIZE,
             log_from: None,
+            history: None,
             revision_prompt: None,
             revision_list_state: ListState::default(),
             revision_files: Vec::new(),
@@ -203,6 +222,7 @@ impl App {
             quit_confirmed: false,
             delete_targets: Vec::new(),
             revert_targets: Vec::new(),
+            resolve_targets: Vec::new(),
             hunk_target: None,
             switch_target: None,
             last_backup: None,
@@ -221,8 +241,12 @@ impl App {
 
     /// Tell the user that something went wrong.
     pub fn show_error(&mut self, text: impl Into<String>) {
+        let mut text = text.into();
+        if NEEDS_CLEANUP.iter().any(|code| text.contains(code)) {
+            text.push_str("\nPress X to clean up, if no other SVN program is running");
+        }
         self.notice = Some(Notice {
-            text: text.into(),
+            text,
             is_error: true,
             shown_at: Instant::now(),
         });
@@ -266,8 +290,9 @@ impl App {
         {
             self.load_status(true);
         }
-        // Older revisions don't change, so there is nothing to reload then.
-        let shows_newest = self.log_from.is_none();
+        // Older revisions don't change, and new ones rarely belong to the file
+        // that the user is looking at.
+        let shows_newest = self.log_from.is_none() && self.history.is_none();
         if shows_newest
             && self.log_loaded_at.elapsed() >= LOG_INTERVAL
             && !self.jobs.is_running(Slot::Log)
@@ -283,21 +308,31 @@ impl App {
         }
     }
 
+    /// Open a popup that goes back to the current panel.
+    fn open_popup(&mut self, popup: ActiveWindow) {
+        self.prev_window = Some(self.active_window.clone());
+        self.active_window = popup;
+    }
+
+    /// Go back to where `open_popup` was called.
+    pub fn close_popup(&mut self) {
+        self.active_window = self
+            .prev_window
+            .take()
+            .unwrap_or(ActiveWindow::ChangedFiles);
+    }
+
     /// Open the help window, saving the current active window so it can be
     /// restored when help is closed.
     pub fn open_help(&mut self) {
-        self.prev_window = Some(self.active_window.clone());
-        self.active_window = ActiveWindow::Help;
+        self.open_popup(ActiveWindow::Help);
         self.help_scroll = 0;
         log::debug!("Opened help window");
     }
 
     /// Close the help window and restore the previously active window.
     pub fn close_help(&mut self) {
-        self.active_window = self
-            .prev_window
-            .take()
-            .unwrap_or(ActiveWindow::ChangedFiles);
+        self.close_popup();
         log::debug!("Closed help window, restored to {:?}", self.active_window);
     }
 }

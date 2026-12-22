@@ -3,10 +3,10 @@
 //! Nothing here touches `App`.
 
 use crate::export;
-use crate::types::{SvnFile, SvnRevision, SvnRevisionFile};
+use crate::types::{SvnFile, SvnRevision, SvnRevisionFile, Target};
 use log::{debug, error};
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -109,19 +109,27 @@ impl Cancel {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Run `command` to its end, or until it is cancelled.
+    /// Run `command` to its end, or until it is cancelled, with `input` as its
+    /// standard input. That has to be short, because it is written at once.
     /// Returns `None` if it was cancelled.
-    fn run(&self, command: &mut Command) -> io::Result<Option<Output>> {
+    fn run(&self, command: &mut Command, input: Option<&str>) -> io::Result<Option<Output>> {
         let (mut out_pipe, mut err_pipe) = {
             let mut state = self.lock();
             if state.cancelled {
                 return Ok(None);
             }
             let mut child = command
-                .stdin(Stdio::null())
+                .stdin(match input {
+                    Some(_) => Stdio::piped(),
+                    None => Stdio::null(),
+                })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
+            if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+                // This fails if svn has already ended, and then it says why.
+                let _ = pipe.write_all(input.as_bytes());
+            }
             let pipes = (child.stdout.take(), child.stderr.take());
             state.child = Some(child);
             pipes
@@ -179,14 +187,24 @@ impl Svn {
         &self.command_log
     }
 
-    fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Vec<u8>, String> {
-        self.run_with_env(args, &[])
+    /// The same working copy, with failures left out of the command log.
+    /// For attempts where the user only cares about the last one.
+    fn quietly(&self) -> Svn {
+        Svn {
+            command_log: CommandLog::default(),
+            ..self.clone()
+        }
     }
 
-    fn run_with_env<S: AsRef<OsStr>>(
+    fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Vec<u8>, String> {
+        self.run_with(args, &[], None)
+    }
+
+    fn run_with<S: AsRef<OsStr>>(
         &self,
         args: &[S],
         env: &[(&str, &OsStr)],
+        input: Option<&str>,
     ) -> Result<Vec<u8>, String> {
         let name = args
             .first()
@@ -195,7 +213,7 @@ impl Svn {
         let mut command = Command::new("svn");
         command.args(args).current_dir(&self.dir);
         command.envs(env.iter().copied());
-        let result = match self.cancel.run(&mut command) {
+        let result = match self.cancel.run(&mut command, input) {
             Ok(None) => return Err("Cancelled".to_string()),
             Ok(Some(output)) if output.status.success() => Ok(output.stdout),
             Ok(Some(output)) => {
@@ -213,7 +231,9 @@ impl Svn {
             }
         };
 
-        const CHANGES: [&str; 6] = ["add", "commit", "delete", "revert", "switch", "update"];
+        const CHANGES: [&str; 8] = [
+            "add", "cleanup", "commit", "delete", "resolve", "revert", "switch", "update",
+        ];
         if result.is_err() || CHANGES.contains(&name.as_str()) {
             let args: Vec<String> = args
                 .iter()
@@ -264,6 +284,67 @@ impl Svn {
         self.on_paths(&["log", "-r", revision], &[root_url])
     }
 
+    /// The history of a file, as far back as `limit` revisions, and where it
+    /// was found. `revision` says which one the user is looking at. Without
+    /// that, `file` is in the working copy.
+    ///
+    /// It starts at the newest revision, unless the file is gone there.
+    pub fn history(
+        &self,
+        file: &Target,
+        revision: Option<&str>,
+        limit: usize,
+    ) -> Result<(HistoryStart, String), String> {
+        let last = file.peg.as_deref().unwrap_or("BASE");
+        let mut starts = vec![(file.clone(), "HEAD"), (file.clone(), last)];
+        // `file` may stand for something else now, so first look for what was
+        // there at the time.
+        let before = revision.and_then(revision_before);
+        if let Some(before) = &before {
+            starts.insert(0, (Target::at(&*file.path, before), before));
+        }
+        if let Some(revision) = revision {
+            let target = Target::at(&*file.path, revision);
+            starts.insert(0, (target.clone(), revision));
+            starts.insert(0, (target, "HEAD"));
+        }
+        let quiet = self.quietly();
+        first_success(starts, |(target, from)| {
+            let start = HistoryStart {
+                target,
+                from: from.to_string(),
+            };
+            let log = quiet.history_from(&start, limit)?;
+            Ok((start, log))
+        })
+    }
+
+    /// The history from a `start` that was found before.
+    pub fn history_from(&self, start: &HistoryStart, limit: usize) -> SvnResult {
+        let range = format!("{}:1", start.from);
+        let limit = limit.to_string();
+        let target = target_arg(&start.target);
+        self.text(&["log", "-r", &range, "--limit", &limit, &target])
+    }
+
+    /// Every line of a file, with the revision that last changed it and who did
+    /// that. Without `revision`, `file` is in the working copy.
+    pub fn blame(&self, file: &Target, revision: Option<&str>) -> Result<Vec<u8>, String> {
+        let Some(revision) = revision else {
+            return self.run(&["blame", &target_arg(file)]);
+        };
+        // The same places as in `history`.
+        let mut versions = vec![(Target::at(&*file.path, revision), revision.to_string())];
+        if let Some(before) = revision_before(revision) {
+            versions.push((Target::at(&*file.path, &before), before));
+        }
+        versions.push((file.clone(), revision.to_string()));
+        let quiet = self.quietly();
+        first_success(versions, |(target, to)| {
+            quiet.run(&["blame", "-r", &format!("1:{to}"), &target_arg(&target)])
+        })
+    }
+
     pub fn root_url(&self) -> SvnResult {
         self.text(&["info", "--show-item", "repos-root-url"])
             .map(|url| url.trim().to_string())
@@ -272,12 +353,24 @@ impl Svn {
     /// Write both versions of every file that `revision` changed below `target`
     /// into `dir`. SVN hands them over by running this program once per file;
     /// see the `export` module for that side and for the layout of `dir`.
-    pub fn export_revision(&self, revision: &str, target: &str, dir: &Path) -> Result<(), String> {
+    pub fn export_revision(
+        &self,
+        revision: &str,
+        target: &Target,
+        dir: &Path,
+    ) -> Result<(), String> {
         let program = std::env::current_exe()
             .map_err(|e| format!("Could not find the lazySVN program: {e}"))?;
         let program = program.to_string_lossy();
-        let args = ["diff", "-c", revision, "--diff-cmd", &program, &peg(target)];
-        self.run_with_env(&args, &[(export::DIR_VARIABLE, dir.as_os_str())])
+        let args = [
+            "diff",
+            "-c",
+            revision,
+            "--diff-cmd",
+            &program,
+            &target_arg(target),
+        ];
+        self.run_with(&args, &[(export::DIR_VARIABLE, dir.as_os_str())], None)
             .map(|_| ())
     }
 
@@ -291,10 +384,14 @@ impl Svn {
         self.run(&["diff", "--internal-diff", &peg(path)])
     }
 
-    /// The changes made in `revision`, optionally limited to one path or URL.
-    pub fn diff_revision(&self, revision: &str, target: Option<&str>) -> Result<Vec<u8>, String> {
+    /// The changes made in `revision`, optionally limited to one target.
+    pub fn diff_revision(
+        &self,
+        revision: &str,
+        target: Option<&Target>,
+    ) -> Result<Vec<u8>, String> {
         let mut args = vec!["diff".to_string(), "-c".into(), revision.into()];
-        args.extend(target.map(peg));
+        args.extend(target.map(target_arg));
         self.run(&args)
     }
 
@@ -310,6 +407,18 @@ impl Svn {
     /// Update to `revision`, leaving any conflicts for the user to resolve.
     pub fn update(&self, revision: &str) -> SvnResult {
         self.text(&["update", "--accept", "postpone", "-r", revision])
+    }
+
+    /// Mark conflicts as resolved, keeping the files as they are now.
+    pub fn resolve<S: AsRef<str>>(&self, paths: &[S]) -> SvnResult {
+        let args = ["resolve", "--accept", "working", "--depth", "empty"];
+        self.on_paths(&args, paths)
+    }
+
+    /// Repair the working copy after a command was interrupted.
+    pub fn clean_up(&self) -> SvnResult {
+        let root = self.text(&["info", "--show-item", "wc-root"])?;
+        self.on_paths(&["cleanup"], &[root.trim()])
     }
 
     /// Point the working copy at `root` to another URL in the repository,
@@ -353,10 +462,23 @@ impl Svn {
         if !username.is_empty() {
             args.extend(["--username", username]);
         }
-        if !password.is_empty() {
+        // Other users can see the arguments of a running program.
+        let input = (!password.is_empty() && self.reads_password()).then_some(password);
+        if input.is_some() {
+            args.extend(["--non-interactive", "--password-from-stdin"]);
+        } else if !password.is_empty() {
             args.extend(["--password", password]);
         }
-        self.on_paths(&args, paths)
+        let paths: Vec<String> = paths.iter().map(|p| peg(p)).collect();
+        args.extend(paths.iter().map(String::as_str));
+        self.run_with(&args, &[], input)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Whether this svn has `--password-from-stdin`.
+    fn reads_password(&self) -> bool {
+        let version = self.text(&["--version", "--quiet"]).unwrap_or_default();
+        is_at_least_1_10(&version)
     }
 }
 
@@ -370,6 +492,61 @@ fn peg(target: &str) -> String {
     }
 }
 
+/// A target as an argument for svn. See `peg`.
+fn target_arg(target: &Target) -> String {
+    match &target.peg {
+        Some(revision) => format!("{}@{revision}", target.path),
+        None => peg(&target.path),
+    }
+}
+
+/// Where the history of a file starts: the file, and its newest revision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryStart {
+    pub target: Target,
+    from: String,
+}
+
+/// Try each of `candidates` until one works, or return the first error.
+fn first_success<C, T>(
+    candidates: impl IntoIterator<Item = C>,
+    attempt: impl Fn(C) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut first_error = None;
+    for candidate in candidates {
+        match attempt(candidate) {
+            Ok(result) => return Ok(result),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_error.unwrap_or_default())
+}
+
+fn revision_before(revision: &str) -> Option<String> {
+    let number: u64 = revision.parse().ok()?;
+    (number > 1).then(|| (number - 1).to_string())
+}
+
+fn is_at_least_1_10(version: &str) -> bool {
+    let mut parts = version.trim().split('.').map(|part| part.parse::<u32>());
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (1, 10),
+        _ => false,
+    }
+}
+
+/// The revision in the last line of `svn update`, such as `Updated to
+/// revision 5.`
+pub fn parse_updated_revision(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        let number = line.strip_prefix("Updated to revision ");
+        let number = number.or_else(|| line.strip_prefix("At revision "))?;
+        number.strip_suffix('.')
+    })
+}
+
 /// Whether the output of `svn update` or `svn switch` reports conflicts.
 pub fn has_conflicts(output: &str) -> bool {
     output.contains("Summary of conflicts:")
@@ -380,13 +557,24 @@ pub fn has_conflicts(output: &str) -> bool {
 /// Parse `svn status`: a status character, then the path from column 9.
 ///
 /// Changelist headers, conflict details and the closing summary are skipped.
+/// So are files that are only locked or switched, because nothing changed.
 pub fn parse_status(output: &str) -> Vec<SvnFile> {
     output
         .lines()
         .filter(|line| is_status_line(line))
-        .map(|line| SvnFile {
-            status: line[..1].to_string(),
-            path: line[8..].to_string(),
+        .filter_map(|line| {
+            // The file itself, its properties, and tree conflicts.
+            let (content, properties, tree) = (&line[..1], &line[1..2], &line[6..7]);
+            let status = if [content, properties, tree].contains(&"C") {
+                "C"
+            } else {
+                content
+            };
+            let has_changed = status != " " || properties != " ";
+            has_changed.then(|| SvnFile {
+                status: status.to_string(),
+                path: line[8..].to_string(),
+            })
         })
         .collect()
 }
@@ -502,6 +690,39 @@ mod tests {
             paths,
             ["props.txt", "moved.txt", "old.txt", "new.txt", "a.txt"]
         );
+    }
+
+    #[test]
+    fn test_parse_status_finds_every_kind_of_conflict() {
+        let files = parse_status(concat!(
+            "C       text.txt\n",
+            " C      props.txt\n",
+            "A  +  C tree.txt\n",
+            "M       fine.txt\n",
+            "  L     locked\n",
+            "    S   switched\n",
+        ));
+        let got: Vec<_> = files.iter().map(|f| (&*f.status, &*f.path)).collect();
+        let conflicts = ["text.txt", "props.txt", "tree.txt"].map(|path| ("C", path));
+        assert_eq!(got[..3], conflicts);
+        assert_eq!(got[3..], [("M", "fine.txt")]);
+    }
+
+    #[test]
+    fn test_is_at_least_1_10() {
+        for (version, expected) in [("1.9.7\n", false), ("1.10.0", true), ("1.14.3\n", true)] {
+            assert_eq!(is_at_least_1_10(version), expected, "{version}");
+        }
+        assert!(is_at_least_1_10("2.0.0-dev"));
+        assert!(!is_at_least_1_10(""));
+    }
+
+    #[test]
+    fn test_parse_updated_revision() {
+        let output = "Updating '.':\nU    a.txt\nUpdated to revision 12.\n";
+        assert_eq!(parse_updated_revision(output), Some("12"));
+        assert_eq!(parse_updated_revision("At revision 3.\n"), Some("3"));
+        assert_eq!(parse_updated_revision(""), None);
     }
 
     #[test]

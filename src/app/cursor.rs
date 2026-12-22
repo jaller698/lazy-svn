@@ -1,6 +1,6 @@
 //! Moving around: focus, the cursor in each list, and scrolling the diff.
 
-use super::{App, DiffSource};
+use super::App;
 use crate::types::ActiveWindow;
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
@@ -35,7 +35,7 @@ impl App {
                 self.refresh_diff();
             }
             ActiveWindow::Revisions => {
-                let selected = self.selected_revision_number().map(DiffSource::Revision);
+                let selected = self.selected_revision_source();
                 if selected.is_some_and(|s| s != self.diff_source) {
                     self.refresh_revision_diff();
                 }
@@ -68,6 +68,9 @@ impl App {
             return;
         }
         match self.active_window {
+            ActiveWindow::Diff if self.blamed_line().is_some() => {
+                self.focus(self.diff_opened_from.clone());
+            }
             // Set directly: the diff should stay as it is.
             ActiveWindow::Diff => self.active_window = self.diff_opened_from.clone(),
             ActiveWindow::RevisionFiles => self.focus(ActiveWindow::Revisions),
@@ -183,10 +186,11 @@ impl App {
     /// The panel in focus, also while a popup is open on top of it.
     pub fn focused_panel(&self) -> ActiveWindow {
         match self.active_window {
-            ActiveWindow::Help => self
-                .prev_window
-                .clone()
-                .unwrap_or(ActiveWindow::ChangedFiles),
+            ActiveWindow::Help | ActiveWindow::ConfirmResolve | ActiveWindow::ConfirmCleanUp => {
+                self.prev_window
+                    .clone()
+                    .unwrap_or(ActiveWindow::ChangedFiles)
+            }
             ActiveWindow::Commit
             | ActiveWindow::ConfirmDelete
             | ActiveWindow::ConfirmRevert

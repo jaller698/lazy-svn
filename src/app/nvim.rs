@@ -4,7 +4,7 @@ use super::{App, DiffSource};
 use crate::export::exported_files;
 use crate::jobs::Slot;
 use crate::svn::Svn;
-use crate::types::ActiveWindow;
+use crate::types::{ActiveWindow, Target};
 use log::{error, info, warn};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -95,7 +95,7 @@ fn open_file(svn: &Svn, server: &str, path: &str, status: &str) -> Result<(), St
 }
 
 /// Show every file that `revision` changed below `target`.
-fn open_revision(svn: &Svn, server: &str, revision: &str, target: &str) -> Result<(), String> {
+fn open_revision(svn: &Svn, server: &str, revision: &str, target: &Target) -> Result<(), String> {
     let dir = export_revision(svn, revision, target)?;
     let expression = format!(
         "v:lua.require'lazy-svn'.open_revision({},{})",
@@ -111,7 +111,7 @@ fn open_revision(svn: &Svn, server: &str, revision: &str, target: &str) -> Resul
 }
 
 /// Fetch both versions of the changed files into a new temporary folder.
-fn export_revision(svn: &Svn, revision: &str, target: &str) -> Result<PathBuf, String> {
+fn export_revision(svn: &Svn, revision: &str, target: &Target) -> Result<PathBuf, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
@@ -150,8 +150,8 @@ impl App {
         // In the log, go by the cursor: the diff may still be loading.
         let source = match self.active_window {
             ActiveWindow::Revisions => self
-                .selected_revision_number()
-                .map_or(DiffSource::Nothing, DiffSource::Revision),
+                .selected_revision_source()
+                .unwrap_or(DiffSource::Nothing),
             _ => self.diff_source.clone(),
         };
         let (revision, target) = match source {
@@ -170,14 +170,21 @@ impl App {
                     self.show_error("Wait until the files have been loaded");
                     return;
                 };
-                (revision, url)
+                (revision, Target::new(url))
             }
-            DiffSource::RevisionFile { revision, path, .. } => (revision, path),
+            DiffSource::RevisionFile { revision, target } => (revision, target),
+            DiffSource::Blame { .. } => {
+                self.show_error("Go back to the diff with Esc to open it in Neovim");
+                return;
+            }
         };
         self.start_nvim_job(move |svn| open_revision(svn, &server, &revision, &target));
     }
 
-    fn start_nvim_job(&mut self, work: impl FnOnce(&Svn) -> Result<(), String> + Send + 'static) {
+    pub(super) fn start_nvim_job(
+        &mut self,
+        work: impl FnOnce(&Svn) -> Result<(), String> + Send + 'static,
+    ) {
         let label = "Opening in Neovim";
         self.jobs.start(Slot::Neovim, label, &self.svn, move |svn| {
             let result = work(svn);

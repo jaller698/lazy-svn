@@ -3,6 +3,7 @@
 use super::App;
 use crate::jobs::{Apply, Message, Slot};
 use crate::svn::Svn;
+use crate::types::ActiveWindow;
 
 impl App {
     /// Whether an action is still running. If so, tell the user to wait.
@@ -18,6 +19,29 @@ impl App {
     /// `label` tells the user what is going on. Check `is_busy` first.
     pub fn start_action(&mut self, label: &str, work: impl FnOnce(&Svn) -> Apply + Send + 'static) {
         self.jobs.start(Slot::Action, label, &self.svn, work);
+    }
+
+    /// Ask the user to confirm `svn cleanup`.
+    pub fn ask_to_clean_up(&mut self) {
+        self.open_popup(ActiveWindow::ConfirmCleanUp);
+    }
+
+    /// Called when the user confirms the prompt (presses 'y').
+    pub fn confirm_clean_up(&mut self) {
+        self.close_popup();
+        if self.is_busy() {
+            return;
+        }
+        self.start_action("Cleaning up", |svn| {
+            let result = svn.clean_up();
+            Box::new(move |app| {
+                match result {
+                    Ok(_) => app.show_info("Cleaned up the working copy"),
+                    Err(e) => app.show_error(e),
+                }
+                app.refresh_all();
+            })
+        });
     }
 
     /// Take in the outcome of a background job. Input is handled elsewhere.

@@ -37,6 +37,7 @@ impl App {
 
     fn show_status(&mut self, status: &str, info: &str) {
         self.file_list = svn::parse_status(status);
+        self.hide_conflict_helpers();
         self.hide_ignored_files();
         info!("SVN status: {} changed file(s)", self.file_list.len());
         self.set_working_copy_info(info);

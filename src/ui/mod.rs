@@ -49,6 +49,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ActiveWindow::ConfirmIgnore => popups::confirm_ignore(f, app),
         ActiveWindow::ConfirmRevertHunk => popups::confirm_revert_hunk(f, app),
         ActiveWindow::ConfirmSwitch => popups::confirm_switch(f, app),
+        ActiveWindow::ConfirmResolve => popups::confirm_resolve(f, app),
+        ActiveWindow::ConfirmCleanUp => popups::confirm_clean_up(f),
         ActiveWindow::Help => popups::help(f, app),
         _ => {}
     }

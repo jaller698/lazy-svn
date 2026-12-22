@@ -29,6 +29,8 @@ pub enum Action {
     PreviousMatch,
     ToggleCommandLog,
     Refresh,
+    UpdateToNewest,
+    CleanUp,
     Back,
     Help,
     Quit,
@@ -36,6 +38,10 @@ pub enum Action {
     ToggleMark,
     ToggleAllMarks,
     OpenFile,
+    EditFile,
+    MarkResolved,
+    FileHistory,
+    Blame,
     Commit,
     CommitWithEditor,
     Discard,
@@ -56,6 +62,7 @@ pub enum Action {
     NextHunk,
     PreviousHunk,
     RevertHunk,
+    GoToBlamedRevision,
     OpenInNeovim,
 }
 
@@ -204,6 +211,18 @@ const EVERYWHERE: &[Binding] = &[
     bind(&[key('n')], Action::NextMatch, "", "Next match"),
     bind(&[key('N')], Action::PreviousMatch, "", "Previous match"),
     bind(
+        &[key('p')],
+        Action::UpdateToNewest,
+        "Update",
+        "Update the working copy to the newest revision",
+    ),
+    bind(
+        &[key('X')],
+        Action::CleanUp,
+        "",
+        "Clean up a working copy that is locked (asks first)",
+    ),
+    bind(
         &[key('@')],
         Action::ToggleCommandLog,
         "",
@@ -224,6 +243,32 @@ const EVERYWHERE: &[Binding] = &[
     bind(&[key('?')], Action::Help, "Keys", "Show or hide this help"),
     bind(&[key('q'), ctrl('c')], Action::Quit, "Quit", "Quit"),
 ];
+
+// These work in several panels.
+const EDIT_FILE: Binding = bind(
+    &[key('e')],
+    Action::EditFile,
+    "Edit",
+    "Open the file in Neovim or your editor, at the conflict or change",
+);
+const MARK_RESOLVED: Binding = bind(
+    &[key('m')],
+    Action::MarkResolved,
+    "",
+    "Mark the conflict in the file, or all in the folder, as resolved",
+);
+const FILE_HISTORY: Binding = bind(
+    &[key('H')],
+    Action::FileHistory,
+    "History",
+    "List the revisions that changed the file",
+);
+const BLAME: Binding = bind(
+    &[key('b')],
+    Action::Blame,
+    "Blame",
+    "Show who last changed each line of the file",
+);
 
 const FILES: &[Binding] = &[
     bind(
@@ -286,6 +331,10 @@ const FILES: &[Binding] = &[
         "",
         "Hide the file by adding it to ~/.config/lazysvn/ignore (asks first)",
     ),
+    EDIT_FILE,
+    MARK_RESOLVED,
+    FILE_HISTORY,
+    BLAME,
 ];
 
 const BRANCHES: &[Binding] = &[bind(
@@ -326,6 +375,12 @@ const REVISIONS: &[Binding] = &[
         "Open in Neovim",
         "Open all changes in the revision in Neovim",
     ),
+    bind(
+        &[key('b')],
+        Action::Blame,
+        "",
+        "In the history of a file, show who last changed each line up to there",
+    ),
 ];
 
 const REVISION_FILES: &[Binding] = &[
@@ -341,6 +396,8 @@ const REVISION_FILES: &[Binding] = &[
         "Open in Neovim",
         "Open the diff of the file in Neovim",
     ),
+    FILE_HISTORY,
+    BLAME,
 ];
 
 const DIFF: &[Binding] = &[
@@ -367,6 +424,16 @@ const DIFF: &[Binding] = &[
         Action::OpenInNeovim,
         "Open in Neovim",
         "Open the diff in Neovim",
+    ),
+    EDIT_FILE,
+    MARK_RESOLVED,
+    FILE_HISTORY,
+    BLAME,
+    bind(
+        &[code(KeyCode::Enter)],
+        Action::GoToBlamedRevision,
+        "",
+        "In blame, go to the revision that last changed the highlighted line",
     ),
 ];
 
@@ -417,6 +484,15 @@ pub fn hints(window: &ActiveWindow) -> impl Iterator<Item = &'static Binding> {
         .iter()
         .chain(EVERYWHERE)
         .filter(|b| !b.hint.is_empty())
+}
+
+/// The main key for an action in `window`.
+pub fn key_for(window: &ActiveWindow, action: Action) -> Option<String> {
+    panel_bindings(window)
+        .iter()
+        .chain(EVERYWHERE)
+        .find(|b| b.action == action)
+        .map(Binding::first_key_label)
 }
 
 /// Whether an action is available in every panel.

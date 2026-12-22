@@ -1,9 +1,10 @@
 //! The Revisions panel: the log, a revision's files, and updating to a revision.
 
+use super::conflicts::conflict_notice;
 use super::{App, DiffSource, REVISION_LOAD_BATCH_SIZE};
 use crate::jobs::Slot;
 use crate::svn::{self, Svn};
-use crate::types::{ActiveWindow, SvnRevision};
+use crate::types::{ActiveWindow, SvnRevision, Target};
 use log::{debug, info, warn};
 use std::time::Instant;
 
@@ -53,8 +54,12 @@ impl App {
         debug!("Fetching SVN log");
         let label = if quiet { "" } else { "Loading revisions" };
         let (from, limit) = (self.log_from.clone(), self.revision_log_limit);
+        let history = self.history.clone();
         self.jobs.start(Slot::Log, label, &self.svn, move |svn| {
-            let result = fetch_log(svn, from.as_deref(), limit);
+            let result = match &history {
+                Some(history) => history.load(svn, limit),
+                None => fetch_log(svn, from.as_deref(), limit),
+            };
             Box::new(move |app| {
                 app.log_loaded_at = Instant::now();
                 match result {
@@ -81,17 +86,20 @@ impl App {
     /// log again, starting at that revision.
     pub fn go_to_typed_revision(&mut self) {
         let typed = self.revision_prompt.take().unwrap_or_default();
-        // Without leading zeros, so that it matches the list.
-        let number = match typed.parse::<u64>() {
-            Ok(number) if number > 0 => number.to_string(),
-            _ if typed.is_empty() => return,
-            _ => {
-                self.show_error(format!("There is no revision {typed}"));
-                return;
-            }
-        };
+        match typed.parse::<u64>() {
+            // Without leading zeros, so that it matches the list.
+            Ok(number) if number > 0 => self.go_to_revision(&number.to_string()),
+            _ if typed.is_empty() => {}
+            _ => self.show_error(format!("There is no revision {typed}")),
+        }
+    }
+
+    pub(super) fn go_to_revision(&mut self, number: &str) {
+        let number = number.to_string();
         let name = format!("r{number}");
-        if let Some(row) = self.revision_list.iter().position(|r| r.revision == name) {
+        let row = self.revision_list.iter().position(|r| r.revision == name);
+        // The history of a file is not the place to look for others.
+        if let (Some(row), None) = (row, &self.history) {
             self.select_row(row);
             return;
         }
@@ -106,29 +114,36 @@ impl App {
                         app.show_info(format!("{name} changed nothing in this folder"));
                     }
                     app.log_from = Some(number);
+                    app.history = None;
                     app.revision_list_state.select(None);
                     app.show_log(revisions);
                 }
                 Err(e) => {
                     app.show_error(e);
-                    // This may have replaced the job that loads the first log.
-                    if app.revision_list.is_empty() {
-                        app.refresh_log();
-                    }
+                    app.load_first_log();
                 }
             })
         });
     }
 
-    /// Start the log at the newest revision again.
+    /// Load the log if nothing is there yet. Another job of the same kind may
+    /// have replaced the one that does this at the start.
+    pub(super) fn load_first_log(&mut self) {
+        if self.revision_list.is_empty() {
+            self.refresh_log();
+        }
+    }
+
+    /// Show all revisions again, starting at the newest.
     pub fn show_newest_revisions(&mut self) {
-        if self.log_from.take().is_some() {
+        let was_history = self.history.take().is_some();
+        if self.log_from.take().is_some() || was_history {
             self.revision_list_state.select(None);
             self.refresh_log();
         }
     }
 
-    fn show_log(&mut self, revisions: Vec<SvnRevision>) {
+    pub(super) fn show_log(&mut self, revisions: Vec<SvnRevision>) {
         info!("SVN log: {} revision(s) loaded", revisions.len());
         // Stay on the same revision when newer ones appear above it.
         let selected = self.selected_revision().map(|r| r.revision.clone());
@@ -209,6 +224,18 @@ impl App {
         is_valid.then(|| number.to_string())
     }
 
+    /// What the Diff panel shows for the selected revision.
+    pub(super) fn selected_revision_source(&self) -> Option<DiffSource> {
+        let revision = self.selected_revision_number()?;
+        Some(match &self.history {
+            Some(history) => DiffSource::RevisionFile {
+                revision,
+                target: history.target().clone(),
+            },
+            None => DiffSource::Revision(revision),
+        })
+    }
+
     /// How many of the loaded revisions are newer than the working copy.
     pub fn newer_revisions(&self) -> usize {
         let number = |r: &str| r.parse::<u64>().ok();
@@ -242,19 +269,23 @@ impl App {
     }
 
     pub fn refresh_revision_diff(&mut self) {
-        let (Some(revision), Some(number)) =
-            (self.selected_revision(), self.selected_revision_number())
-        else {
+        let (Some(revision), Some(number), Some(source)) = (
+            self.selected_revision(),
+            self.selected_revision_number(),
+            self.selected_revision_source(),
+        ) else {
             return;
         };
         let heading = format!(
             "Revision {}: {} | {} | {}",
             revision.revision, revision.author, revision.date, revision.message
         );
-        let url = self.revision_url(&number);
-        let source = DiffSource::Revision(number.clone());
+        let target = match &source {
+            DiffSource::RevisionFile { target, .. } => Some(target.clone()),
+            _ => self.revision_url(&number).map(Target::new),
+        };
         self.load_diff(source, Some(heading), false, move |svn| {
-            svn.diff_revision(&number, url.as_deref())
+            svn.diff_revision(&number, target.as_ref())
         });
     }
 
@@ -367,15 +398,45 @@ impl App {
         let Some(number) = self.revision_files_of.clone() else {
             return;
         };
-        let path = file.path.clone();
+        let target = Target::new(file.path.as_str());
         let source = DiffSource::RevisionFile {
             revision: number.clone(),
-            path: path.clone(),
-            status: file.status.clone(),
+            target: target.clone(),
         };
-        let heading = format!("Revision r{number} file: {path}");
+        let heading = format!("Revision r{number} file: {}", target.path);
         self.load_diff(source, Some(heading), false, move |svn| {
-            svn.diff_revision(&number, Some(&path))
+            svn.diff_revision(&number, Some(&target))
+        });
+    }
+
+    /// Update the working copy to the newest revision.
+    pub fn update_to_newest(&mut self) {
+        info!("Updating working copy to the newest revision");
+        self.start_action("Updating", |svn| {
+            let result = svn.update("HEAD");
+            Box::new(move |app| {
+                match result {
+                    Ok(output) => {
+                        let reached = match svn::parse_updated_revision(&output) {
+                            Some(number) => format!("r{number}"),
+                            None => "the newest revision".to_string(),
+                        };
+                        if svn::has_conflicts(&output) {
+                            let what = format!("Updated to {reached}");
+                            app.show_error(conflict_notice(&what));
+                        } else if app.working_copy_revision.as_deref()
+                            == svn::parse_updated_revision(&output)
+                        {
+                            app.show_info(format!("Already up to date at {reached}"));
+                        } else {
+                            app.show_info(format!("Updated to {reached}"));
+                        }
+                    }
+                    Err(e) => app.show_error(e),
+                }
+                app.refresh_status();
+                app.refresh_log();
+            })
         });
     }
 
@@ -392,7 +453,7 @@ impl App {
             Box::new(move |app| {
                 match result {
                     Ok(output) if svn::has_conflicts(&output) => {
-                        app.show_error(format!("Updated to r{number}, with conflicts to resolve"));
+                        app.show_error(conflict_notice(&format!("Updated to r{number}")));
                     }
                     Ok(_) => app.show_info(format!("Updated to r{number}")),
                     Err(e) => app.show_error(e),

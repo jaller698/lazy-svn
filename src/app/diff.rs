@@ -1,5 +1,6 @@
 //! The Diff panel: loading, colouring and scrolling diffs.
 
+use super::history::style_blame_line;
 use super::{App, DiffSource};
 use crate::jobs::Slot;
 use crate::svn::Svn;
@@ -53,10 +54,15 @@ impl App {
         let heading_style = Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD);
+        let text = String::from_utf8_lossy(&diff);
+        let lines = match source {
+            DiffSource::Blame { .. } => text.lines().map(style_blame_line).collect(),
+            _ => Self::style_diff_output(&text),
+        };
         self.current_diff = heading
             .map(|text| Line::from(Span::styled(text, heading_style)))
             .into_iter()
-            .chain(Self::style_diff_output(&String::from_utf8_lossy(&diff)))
+            .chain(lines)
             .collect();
         self.diff_bytes = diff;
         // When the same diff is reloaded, stay in place.

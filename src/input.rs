@@ -27,6 +27,8 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
         ActiveWindow::ConfirmIgnore => confirm_ignore(app, key.code),
         ActiveWindow::ConfirmRevertHunk => confirm_revert_hunk(app, key.code),
         ActiveWindow::ConfirmSwitch => confirm_switch(app, key.code),
+        ActiveWindow::ConfirmResolve => confirm_resolve(app, key.code),
+        ActiveWindow::ConfirmCleanUp => confirm_clean_up(app, key.code),
         ActiveWindow::Help => return help(app, key),
         _ => return panel(app, key),
     }
@@ -72,6 +74,9 @@ fn run(app: &mut App, action: Action) {
             | Action::SwitchBranch
             | Action::UpdateToRevision
             | Action::RevertHunk
+            | Action::MarkResolved
+            | Action::UpdateToNewest
+            | Action::CleanUp
     );
     // Say so before opening a popup, rather than after the user confirms it.
     if changes_something && app.is_busy() {
@@ -97,11 +102,17 @@ fn run(app: &mut App, action: Action) {
         Action::PreviousMatch => app.go_to_match(false),
         Action::ToggleCommandLog => app.toggle_command_log(),
         Action::Refresh => app.refresh_all(),
+        Action::UpdateToNewest => app.update_to_newest(),
+        Action::CleanUp => app.ask_to_clean_up(),
         Action::Back => app.go_back(),
         Action::Help => app.open_help(),
         Action::ToggleMark => app.toggle_file_selection(),
         Action::ToggleAllMarks => app.toggle_all_marks(),
         Action::OpenFile => app.open_selected_file(),
+        Action::EditFile => app.edit_file(),
+        Action::MarkResolved => app.mark_as_resolved(),
+        Action::FileHistory => app.show_file_history(),
+        Action::Blame => app.show_blame(),
         Action::Commit => app.open_commit_window(),
         Action::CommitWithEditor => app.commit_with_editor(),
         Action::Discard => app.svn_revert_marked(),
@@ -117,6 +128,7 @@ fn run(app: &mut App, action: Action) {
         Action::NextHunk => app.scroll_diff_next_hunk(),
         Action::PreviousHunk => app.scroll_diff_prev_hunk(),
         Action::RevertHunk => app.revert_current_hunk(),
+        Action::GoToBlamedRevision => app.go_to_blamed_revision(),
         Action::OpenInNeovim => app.open_in_nvim(),
         // Handled in `panel`, because it has to end the main loop.
         Action::Quit => {}
@@ -262,6 +274,25 @@ fn confirm_revert_hunk(app: &mut App, code: KeyCode) {
             app.hunk_target = None;
             app.active_window = ActiveWindow::Diff;
         }
+        _ => {}
+    }
+}
+
+fn confirm_resolve(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('y') | KeyCode::Enter => app.confirm_resolve(),
+        KeyCode::Char('n') | KeyCode::Esc => {
+            app.resolve_targets.clear();
+            app.close_popup();
+        }
+        _ => {}
+    }
+}
+
+fn confirm_clean_up(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('y') | KeyCode::Enter => app.confirm_clean_up(),
+        KeyCode::Char('n') | KeyCode::Esc => app.close_popup(),
         _ => {}
     }
 }

@@ -11,7 +11,7 @@ use ratatui::{
 };
 
 use crate::app::{App, DiffSource, Search};
-use crate::keys::{Binding, hints, is_general};
+use crate::keys::{Action, Binding, hints, is_general, key_for};
 use crate::types::{ActiveWindow, FileTreeNode};
 
 fn panel_block(title: &str, border_color: Color) -> Block<'_> {
@@ -88,6 +88,9 @@ pub fn files(f: &mut Frame, app: &mut App, area: Rect) {
                         "M" => Style::default().fg(Color::Blue),
                         "A" => Style::default().fg(Color::Green),
                         "D" => Style::default().fg(Color::Red),
+                        "C" => Style::default()
+                            .fg(Color::LightRed)
+                            .add_modifier(Modifier::BOLD),
                         _ => Style::default().fg(Color::White),
                     }
                 };
@@ -202,10 +205,13 @@ pub fn revisions(f: &mut Frame, app: &mut App, area: Rect) {
                     }
                 })
                 .collect(),
-            match (&app.log_from, app.newer_revisions()) {
-                (Some(from), _) => format!(" 3: Revisions from r{from} (Esc: newest) "),
-                (None, 0) => " 3: Revisions ".to_string(),
-                (None, newer) => format!(" 3: Revisions ({newer} newer) "),
+            match (&app.history, &app.log_from, app.newer_revisions()) {
+                (Some(history), _, _) => {
+                    format!(" 3: History of {} (Esc: all) ", history.target().name())
+                }
+                (None, Some(from), _) => format!(" 3: Revisions from r{from} (Esc: newest) "),
+                (None, None, 0) => " 3: Revisions ".to_string(),
+                (None, None, newer) => format!(" 3: Revisions ({newer} newer) "),
             },
         )
     };
@@ -227,10 +233,13 @@ pub fn diff(f: &mut Frame, app: &App, area: Rect) {
         DiffSource::Nothing => " 4: Diff ".to_string(),
         DiffSource::File(path) => format!(" 4: Diff of {path} "),
         DiffSource::Revision(revision) => format!(" 4: Diff of r{revision} "),
-        DiffSource::RevisionFile { revision, path, .. } => {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            format!(" 4: Diff of {name} in r{revision} ")
+        DiffSource::RevisionFile { revision, target } => {
+            format!(" 4: Diff of {} in r{revision} ", target.name())
         }
+        DiffSource::Blame { target, revision } => match revision {
+            Some(revision) => format!(" 4: Blame of {} in r{revision} ", target.name()),
+            None => format!(" 4: Blame of {} ", target.name()),
+        },
     };
 
     // Only what fits, so that a huge diff doesn't slow down drawing.
@@ -245,13 +254,14 @@ pub fn diff(f: &mut Frame, app: &App, area: Rect) {
                 }
             }
         }
-        // Point out the hunk that would be discarded.
-        if app.current_diff_file().is_some() {
-            if let Some((_, hunk)) = app.current_hunk() {
-                if let Some(line) = hunk.checked_sub(start).and_then(|i| lines.get_mut(i)) {
-                    *line = std::mem::take(line).patch_style(highlight_style());
-                }
-            }
+        // Point out the hunk that would be discarded, or the line to look up.
+        let pointed_out = match app.current_diff_file() {
+            Some(_) => app.current_hunk().map(|(_, line)| line),
+            None => app.blamed_line(),
+        };
+        let row = pointed_out.and_then(|line| line.checked_sub(start));
+        if let Some(line) = row.and_then(|row| lines.get_mut(row)) {
+            *line = std::mem::take(line).patch_style(highlight_style());
         }
     }
     let diff_paragraph = Paragraph::new(lines)
@@ -352,6 +362,15 @@ pub fn status_bar(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(bottom_line(app, line_area.width as usize), line_area);
 }
 
+const CONFLICT_HINTS: [(&str, Action); 2] = [
+    ("Edit the conflict", Action::EditFile),
+    ("Mark as resolved", Action::MarkResolved),
+];
+const BLAME_HINTS: [(&str, Action); 2] = [
+    ("Go to the revision", Action::GoToBlamedRevision),
+    ("History of the file", Action::FileHistory),
+];
+
 fn bottom_line(app: &App, width: usize) -> Line<'static> {
     let mut spans = Vec::new();
     if let Some(label) = app.jobs.busy_label() {
@@ -382,6 +401,23 @@ fn bottom_line(app: &App, width: usize) -> Line<'static> {
     let general: Vec<String> = general.into_iter().map(text).collect();
     room = room.saturating_sub(general.join(" | ").len());
     let mut shown = Vec::new();
+    // What to do about a conflict or in blame goes first.
+    let is_blame = window == ActiveWindow::Diff && app.blamed_line().is_some();
+    let special: &[(&str, Action)] = if is_blame {
+        &BLAME_HINTS
+    } else if !app.conflicts_in_focus().is_empty() {
+        &CONFLICT_HINTS
+    } else {
+        &[]
+    };
+    for (hint, action) in special {
+        let key = key_for(&window, *action).unwrap_or_default();
+        let hint = format!("{hint}: {key}");
+        room = room.saturating_sub(hint.len() + 3);
+        shown.push(hint);
+    }
+    // The other keys of the Diff panel are about diffs.
+    let panel = if is_blame { Vec::new() } else { panel };
     for hint in panel.into_iter().map(text) {
         let Some(rest) = room.checked_sub(hint.len() + 3) else {
             break;

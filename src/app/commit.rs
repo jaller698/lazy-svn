@@ -1,5 +1,6 @@
 //! The commit popup: message editing, draft persistence and `svn commit`.
 
+use super::conflicts::conflict_among;
 use super::{AfterEditing, App};
 use crate::svn::Svn;
 use crate::text::TextInput;
@@ -14,9 +15,8 @@ pub struct CommitForm {
     pub message: TextInput,
     pub username: TextInput,
     /// Kept only until the commit is done or cancelled, and never written to
-    /// disk. While `svn` runs it may be visible in the list of processes,
-    /// because it is passed with `--password`. SVN can store credentials
-    /// itself (in `~/.subversion/auth`), which is safer.
+    /// disk. SVN before 1.10 can only take it as an argument, and then other
+    /// users can see it in the list of processes while `svn` runs.
     pub password: TextInput,
     /// The field that receives what the user types.
     pub active_field: CommitField,
@@ -35,6 +35,10 @@ impl CommitForm {
 impl App {
     /// Open the commit window, with the draft if there is one.
     pub fn open_commit_window(&mut self) {
+        if let Some(conflict) = conflict_among(&self.files_to_commit()) {
+            self.show_error(conflict);
+            return;
+        }
         self.load_draft_if_empty();
         self.active_window = ActiveWindow::Commit;
     }
@@ -145,6 +149,10 @@ impl App {
         }
         if files.is_empty() {
             self.show_error("There is nothing to commit");
+            return;
+        }
+        if let Some(conflict) = conflict_among(&files) {
+            self.show_error(conflict);
             return;
         }
         if self.is_busy() {

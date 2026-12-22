@@ -4,7 +4,7 @@ use super::App;
 use super::DiffSource;
 use crate::paths::Paths;
 use crate::svn::Svn;
-use crate::types::ActiveWindow;
+use crate::types::{ActiveWindow, FileTreeNode};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -575,4 +575,253 @@ fn test_go_to_a_revision_outside_this_folder() {
     app.focus(ActiveWindow::RevisionFiles);
     app.settle();
     assert!(app.revision_files[0].path.ends_with("branches/other/a.txt"));
+}
+
+impl Sandbox {
+    /// Commit `content` for `a.txt` from another working copy.
+    fn commit_as_colleague(&self, content: &str) {
+        let other = self.root.path().join("other");
+        if !other.exists() {
+            let args = ["checkout", &self.url("trunk"), "other"];
+            run("svn", &args, self.root.path().into());
+        }
+        run("svn", &["update"], other.clone());
+        fs::write(other.join("a.txt"), content).unwrap();
+        run("svn", &["commit", "-m", "by a colleague"], other);
+    }
+
+    /// An app where updating has caused a conflict in `a.txt`.
+    fn open_with_conflict(&self) -> App {
+        self.commit_as_colleague("one\ntheirs\n");
+        self.write("a.txt", "one\nmine\n");
+        let mut app = self.open();
+        app.update_to_newest();
+        app.settle();
+        app
+    }
+}
+
+/// Put the cursor in the Files panel on `path`.
+fn select_file(app: &mut App, path: &str) {
+    let is_it = |node: &FileTreeNode| match node {
+        FileTreeNode::File { path: p, .. } | FileTreeNode::Dir { path: p, .. } => p == path,
+    };
+    let row = app.visible_items.iter().position(is_it);
+    app.file_list_state.select(Some(row.expect(path)));
+}
+
+fn listed_files(app: &App) -> Vec<(&str, &str)> {
+    app.file_list
+        .iter()
+        .map(|f| (f.status.as_str(), f.path.as_str()))
+        .collect()
+}
+
+fn revisions(app: &App) -> Vec<&str> {
+    app.revision_list
+        .iter()
+        .map(|r| r.revision.as_str())
+        .collect()
+}
+
+fn diff_text(app: &App) -> String {
+    let lines: Vec<String> = app.current_diff.iter().map(|l| l.to_string()).collect();
+    lines.join("\n")
+}
+
+#[test]
+fn update_brings_the_newest_revision() {
+    let sandbox = Sandbox::new();
+    sandbox.commit_as_colleague("one\ntheirs\n");
+    let mut app = sandbox.open();
+    app.update_to_newest();
+    app.settle();
+    assert_no_error(&app);
+    assert_eq!(app.notice.as_ref().unwrap().text, "Updated to r3");
+    assert_eq!(sandbox.read("a.txt"), "one\ntheirs\n");
+    app.update_to_newest();
+    app.settle();
+    assert_eq!(
+        app.notice.as_ref().unwrap().text,
+        "Already up to date at r3"
+    );
+}
+
+#[test]
+fn commit_during_a_conflict_adds_nothing() {
+    let sandbox = Sandbox::new();
+    let mut app = sandbox.open_with_conflict();
+    assert!(error(&app).contains("Press e"));
+    sandbox.write("new.txt", "new\n");
+    app.refresh_status();
+    app.settle();
+    // SVN's own files are left out.
+    assert_eq!(listed_files(&app), [("C", "a.txt"), ("?", "new.txt")]);
+
+    let before = sandbox.status();
+    app.commit.message.set("all");
+    assert!(!commit(&mut app));
+    assert!(error(&app).contains("a.txt"));
+    assert_eq!(sandbox.status(), before);
+}
+
+#[test]
+fn resolve_asks_while_there_are_conflict_markers() {
+    let sandbox = Sandbox::new();
+    let mut app = sandbox.open_with_conflict();
+    select_file(&mut app, "a.txt");
+    app.mark_as_resolved();
+    assert_eq!(app.active_window, ActiveWindow::ConfirmResolve);
+    app.close_popup();
+    assert_eq!(app.active_window, ActiveWindow::ChangedFiles);
+
+    sandbox.write("a.txt", "one\nboth\n");
+    app.mark_as_resolved();
+    app.settle();
+    assert_no_error(&app);
+    assert_eq!(listed_files(&app), [("M", "a.txt")]);
+    assert_eq!(sandbox.status(), ["M       a.txt"]);
+    app.commit.message.set("resolved");
+    assert!(commit(&mut app));
+}
+
+#[test]
+fn tree_conflict_can_be_resolved() {
+    let sandbox = Sandbox::new();
+    let trunk_file = sandbox.url("trunk/a.txt");
+    sandbox.svn(&["delete", "-m", "gone", &trunk_file]);
+    sandbox.write("a.txt", "edited\n");
+    let mut app = sandbox.open();
+    app.update_to_newest();
+    app.settle();
+    assert!(error(&app).contains("conflicts"));
+    assert_eq!(listed_files(&app), [("C", "a.txt")]);
+    select_file(&mut app, "a.txt");
+    app.mark_as_resolved();
+    app.settle();
+    assert_no_error(&app);
+    assert_eq!(listed_files(&app), [("A", "a.txt")]);
+}
+
+#[test]
+fn history_lists_only_the_revisions_of_the_file() {
+    let sandbox = Sandbox::new();
+    sandbox.commit_as_colleague("one\ntheirs\n");
+    sandbox.write("dir/b.txt", "changed\n");
+    sandbox.svn(&["commit", "-m", "only b"]);
+    sandbox.write("a.txt", "one\nmine\n");
+    let mut app = sandbox.open();
+    assert_eq!(revisions(&app), ["r4", "r3", "r2", "r1"]);
+
+    select_file(&mut app, "a.txt");
+    app.show_file_history();
+    app.settle();
+    assert_no_error(&app);
+    assert_eq!(app.active_window, ActiveWindow::Revisions);
+    assert_eq!(revisions(&app), ["r3", "r2"]);
+    assert!(diff_text(&app).contains("+theirs"));
+    // r2 added b.txt too, but this is about a.txt.
+    app.move_down();
+    app.settle();
+    assert!(diff_text(&app).contains("+two"));
+    assert!(!diff_text(&app).contains("b.txt"));
+    // Blame goes back to the file as it was in this revision.
+    app.show_blame();
+    app.settle();
+    assert!(diff_text(&app).contains(" two"));
+    app.go_back();
+    app.settle();
+    assert!(diff_text(&app).contains("+two"));
+
+    // Reloading keeps the history, and Esc ends it.
+    app.refresh_all();
+    app.settle();
+    assert_eq!(revisions(&app), ["r3", "r2"]);
+    app.go_back();
+    app.settle();
+    assert_eq!(revisions(&app), ["r4", "r3", "r2", "r1"]);
+    assert_eq!(app.diff_source, DiffSource::Revision("4".into()));
+}
+
+#[test]
+fn history_and_blame_work_for_a_deleted_or_moved_file() {
+    let sandbox = Sandbox::new();
+    sandbox.svn(&["move", "a.txt", "moved@2.txt"]);
+    sandbox.svn(&["commit", "-m", "move"]);
+    sandbox.svn(&["update"]);
+    let mut app = sandbox.open();
+    app.focus(ActiveWindow::RevisionFiles);
+    app.settle();
+    for (name, history, blame) in [
+        ("a.txt", ["r2"].as_slice(), "     2"),
+        ("moved@2.txt", &["r3", "r2"], "     2"),
+    ] {
+        app.focus(ActiveWindow::RevisionFiles);
+        app.settle();
+        let row = app
+            .revision_files
+            .iter()
+            .position(|f| f.path.ends_with(name));
+        app.select_row(row.expect(name));
+        app.settle();
+        app.show_blame();
+        app.settle();
+        assert!(diff_text(&app).lines().nth(1).unwrap().starts_with(blame));
+        app.go_back();
+        app.settle();
+        assert_eq!(app.active_window, ActiveWindow::RevisionFiles);
+        app.show_file_history();
+        app.settle();
+        assert_no_error(&app);
+        assert_eq!(revisions(&app), history, "{name}");
+        app.go_back();
+        app.settle();
+    }
+}
+
+#[test]
+fn blame_leads_to_the_revision_of_a_line() {
+    let sandbox = Sandbox::new();
+    sandbox.commit_as_colleague("one\ntheirs\n");
+    sandbox.svn(&["update"]);
+    sandbox.write("a.txt", "one\ntheirs\nnot committed\n");
+    let mut app = sandbox.open();
+    select_file(&mut app, "a.txt");
+    app.show_blame();
+    app.settle();
+    assert_eq!(app.active_window, ActiveWindow::Diff);
+
+    app.select_row(3);
+    app.go_to_blamed_revision();
+    assert!(error(&app).contains("not been committed"));
+    app.select_row(2);
+    app.go_to_blamed_revision();
+    app.settle();
+    assert_eq!(app.active_window, ActiveWindow::Revisions);
+    assert_eq!(app.selected_revision_number().as_deref(), Some("3"));
+    assert_eq!(app.diff_source, DiffSource::Revision("3".into()));
+}
+
+#[test]
+fn unversioned_files_have_no_history() {
+    let sandbox = Sandbox::new();
+    sandbox.write("new.txt", "new\n");
+    let mut app = sandbox.open();
+    app.show_file_history();
+    assert!(error(&app).contains("not under version control"));
+    app.show_blame();
+    assert_eq!(app.active_window, ActiveWindow::ChangedFiles);
+}
+
+#[test]
+fn clean_up_works_from_a_subfolder() {
+    let sandbox = Sandbox::new();
+    let svn = Svn::new(sandbox.path("dir"));
+    let mut app = App::open(svn, Paths::in_home(sandbox.root.path().join("home")));
+    app.settle();
+    app.ask_to_clean_up();
+    app.confirm_clean_up();
+    app.settle();
+    assert_no_error(&app);
+    assert_eq!(app.active_window, ActiveWindow::ChangedFiles);
 }

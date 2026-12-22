@@ -271,13 +271,31 @@ function M.open_message(path, commits)
 	return 1
 end
 
+--- Open a file of the working copy to edit it, in the tab that has it already
+--- or else in a new one.
+--- This is called from the Rust binary via `nvim --remote-expr`.
+---@param path string
+---@param line integer
+---@return integer
+function M.edit_file(path, line)
+	vim.schedule(function()
+		vim.cmd("stopinsert")
+		vim.cmd("tab drop " .. vim.fn.fnameescape(path))
+		-- SVN may have changed it since it was opened.
+		vim.cmd("checktime")
+		pcall(vim.api.nvim_win_set_cursor, 0, { line, 0 })
+		vim.cmd("normal! zvzz")
+	end)
+
+	return 1
+end
+
 --- Setup the plugin.
 --- Creates the `:LazySVN` user command.
 ---@param opts? table
 function M.setup(opts)
 	opts = opts or {}
 	vim.api.nvim_create_user_command("LazySVN", M.open, { desc = "Open lazySVN TUI" })
-	vim.api.nvim_create_user_command("LazySvnOpenDiff", M.open_diff, { desc = "Open lazySVN TUI Diff" })
 end
 
 return M

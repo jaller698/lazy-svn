@@ -4,6 +4,7 @@
 //! next to each other in the project folder.
 
 use super::App;
+use super::conflicts::conflict_notice;
 use crate::jobs::Slot;
 use crate::svn::{self, Svn};
 use crate::types::{ActiveWindow, Branch};
@@ -136,12 +137,11 @@ impl App {
                         // The log belongs to the old branch. Start again at the top.
                         app.revision_list_state.select(None);
                         app.log_from = None;
+                        app.history = None;
                         app.revision_files_of = None;
                         if svn::has_conflicts(&output) {
-                            app.show_error(format!(
-                                "Switched to {}, with conflicts to resolve",
-                                branch.name
-                            ));
+                            let what = format!("Switched to {}", branch.name);
+                            app.show_error(conflict_notice(&what));
                         } else {
                             app.show_info(format!("Switched to {}", branch.name));
                         }

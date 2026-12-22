@@ -1,8 +1,9 @@
-//! Writing the commit message in Neovim, or in the user's editor when lazySVN
-//! runs outside Neovim.
+//! Editing the commit message and files in Neovim, or in the user's editor when
+//! lazySVN runs outside Neovim.
 
-use super::App;
+use super::conflicts::first_conflict_line;
 use super::nvim::{nvim_server_address, run_in_nvim, vim_single_quote};
+use super::{App, DiffSource};
 use crate::jobs::Slot;
 use crate::types::{ActiveWindow, SvnFile};
 use log::warn;
@@ -23,11 +24,15 @@ pub enum AfterEditing {
     OpenCommitWindow,
 }
 
-/// A message to be edited in a program that needs the whole terminal.
-pub struct EditorRequest {
-    file: PathBuf,
-    after: AfterEditing,
-    files: Vec<SvnFile>,
+/// Something to be edited in a program that needs the whole terminal.
+pub enum EditorRequest {
+    Message {
+        file: PathBuf,
+        after: AfterEditing,
+        files: Vec<SvnFile>,
+    },
+    /// A file in the working copy.
+    File(PathBuf),
 }
 
 /// What the editor starts with: the message, and what will be committed.
@@ -161,7 +166,7 @@ impl App {
 
         let Some(server) = nvim_server_address() else {
             // The main loop runs it, because it has to hand over the terminal.
-            self.editor_request = Some(EditorRequest { file, after, files });
+            self.editor_request = Some(EditorRequest::Message { file, after, files });
             return;
         };
         let label = "Writing the message in Neovim";
@@ -174,9 +179,75 @@ impl App {
 
     /// Run the editor on the terminal, which has to be free.
     pub fn run_editor(&mut self, request: EditorRequest) {
-        let EditorRequest { file, after, files } = request;
-        let result = take_message(&file, edit_in_terminal(&file));
-        self.finish_editing(result, after, &files);
+        match request {
+            EditorRequest::Message { file, after, files } => {
+                let result = take_message(&file, edit_in_terminal(&file));
+                self.finish_editing(result, after, &files);
+            }
+            EditorRequest::File(file) => {
+                if let Err(e) = edit_in_terminal(&file) {
+                    self.show_error(e);
+                }
+                self.refresh_status();
+            }
+        }
+    }
+
+    /// Open the file under the cursor, or the one the diff shows, to edit it.
+    pub fn edit_file(&mut self) {
+        let path = match self.active_window {
+            ActiveWindow::ChangedFiles => self.path_under_cursor(),
+            _ => match &self.diff_source {
+                DiffSource::Blame {
+                    target,
+                    revision: None,
+                } => Some(target.path.as_str()),
+                _ => self.current_diff_file(),
+            },
+        };
+        let Some(path) = path.map(str::to_string) else {
+            self.show_error("Only files from the Files panel can be edited");
+            return;
+        };
+        let file = self.svn.dir.join(&path);
+        if !file.is_file() {
+            self.show_error(format!("{path} is not a file that can be edited"));
+            return;
+        }
+        let line = self.line_to_edit(&path, &file);
+        // Neovim has its own current folder.
+        let file = match file.canonicalize() {
+            Ok(file) => file,
+            Err(e) => {
+                self.show_error(format!("Could not find {path}: {e}"));
+                return;
+            }
+        };
+        let Some(server) = nvim_server_address() else {
+            self.editor_request = Some(EditorRequest::File(file));
+            return;
+        };
+        let expression = format!(
+            "v:lua.require'lazy-svn'.edit_file({},{line})",
+            vim_single_quote(&file.to_string_lossy()),
+        );
+        self.start_nvim_job(move |_| run_in_nvim(&server, &expression));
+    }
+
+    /// The line that the user has scrolled the diff to. Otherwise the first
+    /// conflict, or else the first change.
+    fn line_to_edit(&self, path: &str, file: &Path) -> usize {
+        let conflict = || first_conflict_line(&fs::read(file).ok()?);
+        let shown = match self.current_diff_file() {
+            Some(shown) if shown == path => self.current_change_line(),
+            Some(_) => None,
+            None => self.blamed_line(),
+        };
+        shown
+            .filter(|_| self.active_window == ActiveWindow::Diff && self.diff_scroll > 0)
+            .or_else(conflict)
+            .or(shown)
+            .unwrap_or(1)
     }
 
     /// Take over the message from the editor. `None` means it was not saved.
