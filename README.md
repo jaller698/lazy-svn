@@ -1,6 +1,6 @@
 # lazy-svn
 
-A Neovim plugin that opens the lazySVN TUI (built in Rust) inside a [snacks.nvim](https://github.com/folke/snacks.nvim) terminal window.
+A Neovim plugin that opens the vibe-coded lazySVN TUI (built in Rust) inside a [snacks.nvim](https://github.com/folke/snacks.nvim) terminal window.
 
 ## Requirements
 
