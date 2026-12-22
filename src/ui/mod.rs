@@ -114,6 +114,17 @@ mod tests {
     }
 
     #[test]
+    fn test_version_is_in_the_bottom_right_corner() {
+        let mut app = App::test_new();
+        let version = concat!(" v", env!("CARGO_PKG_VERSION"));
+        for width in [60, 120] {
+            assert!(screen(&mut app, width, 20).ends_with(version), "{width}");
+        }
+        // The keys go first when there is no room.
+        assert!(!screen(&mut app, 40, 20).contains(version));
+    }
+
+    #[test]
     fn test_command_log_leaves_room_for_the_diff() {
         let mut app = App::test_new();
         assert!(screen(&mut app, 100, 40).contains("Command log"));

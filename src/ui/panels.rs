@@ -341,7 +341,11 @@ pub fn split_off_status_bar(app: &App, area: Rect) -> (Rect, Rect) {
     (main, bar)
 }
 
+/// Cargo fills in the version from `Cargo.toml` when it builds the program.
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// The outcome of the last action, above what is going on and the key hints.
+/// The version is in the corner.
 pub fn status_bar(f: &mut Frame, app: &App, area: Rect) {
     let [notice_area, line_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
@@ -359,7 +363,20 @@ pub fn status_bar(f: &mut Frame, app: &App, area: Rect) {
             notice_area,
         );
     }
-    f.render_widget(bottom_line(app, line_area.width as usize), line_area);
+    let [keys_area, version_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(VERSION.len() as u16 + 1),
+    ])
+    .areas(line_area);
+    let keys = bottom_line(app, keys_area.width as usize);
+    // The keys matter more when there is no room for both.
+    if keys.width() > keys_area.width as usize {
+        f.render_widget(keys, line_area);
+        return;
+    }
+    f.render_widget(keys, keys_area);
+    let version = Line::styled(VERSION, Style::default().fg(Color::DarkGray));
+    f.render_widget(version.right_aligned(), version_area);
 }
 
 const CONFLICT_HINTS: [(&str, Action); 2] = [
