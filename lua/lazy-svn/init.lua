@@ -237,7 +237,6 @@ function M.open_message(path, commits)
 		local buf = vim.api.nvim_get_current_buf()
 		vim.bo[buf].bufhidden = "wipe"
 		vim.bo[buf].buflisted = false
-		vim.bo[buf].filetype = "svn"
 		if commits then
 			vim.wo[win].winbar = "Commit message   :wq commits, :q! cancels"
 		else

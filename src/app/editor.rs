@@ -12,8 +12,9 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The line SVN itself puts below the message in an editor.
-const IGNORE_BELOW: &str = "--This line, and those below, will be ignored--";
+/// Below this line nothing belongs to the message. It looks like the one Git
+/// uses, because editors and language servers know that one.
+const IGNORE_BELOW: &str = "# ------------------------ >8 ------------------------";
 
 /// What to do with the message after the user saved it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,9 +36,9 @@ fn editor_text(message: &str, files: &[SvnFile], after: AfterEditing) -> String 
         AfterEditing::Commit => "Save and close to commit. Close without saving to cancel.",
         AfterEditing::OpenCommitWindow => "Save and close to go back to the commit window.",
     };
-    let mut text = format!("{message}\n\n{IGNORE_BELOW}\n\n{explanation}\n\n");
+    let mut text = format!("{message}\n\n{IGNORE_BELOW}\n# {explanation}\n#\n");
     for file in files {
-        text.push_str(&format!("{}    {}\n", file.status, file.path));
+        text.push_str(&format!("# {}    {}\n", file.status, file.path));
     }
     text
 }
@@ -51,14 +52,15 @@ fn message_in(text: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-/// Write `text` to a new temporary file. Editors know this name from SVN, so
-/// they highlight it as a commit message.
+/// Write `text` to a new temporary file. The name is that of a Git commit
+/// message, because few tools know SVN. With it, Neovim uses the `gitcommit`
+/// file type, and spelling and grammar checkers such as harper-ls just work.
 fn create_message_file(text: &str) -> Result<PathBuf, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
     let dir = std::env::temp_dir().join(format!("lazysvn-commit-{nanos}"));
-    let file = dir.join("svn-commit.tmp");
+    let file = dir.join("COMMIT_EDITMSG");
     fs::create_dir(&dir)
         .and_then(|()| fs::write(&file, text))
         .map_err(|e| format!("Could not write {}: {e}", file.display()))?;
@@ -231,11 +233,11 @@ mod tests {
     fn test_message_survives_the_editor() {
         let files = [svn_file("M", "a.txt")];
         let text = editor_text("Fix it\n\nDetails", &files, AfterEditing::Commit);
-        assert!(text.contains("M    a.txt"));
+        assert!(text.contains("# M    a.txt"));
         assert_eq!(message_in(&text), "Fix it\n\nDetails");
         let empty = editor_text("", &files, AfterEditing::Commit);
         assert_eq!(message_in(&empty), "");
-        // Without the marker, everything is the message.
+        // Lines with a # above the marker are part of the message.
         assert_eq!(message_in("# 12: fix\r\nmore\n"), "# 12: fix\nmore");
     }
 

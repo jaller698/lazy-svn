@@ -110,6 +110,8 @@ The commit window has the usual editing keys:
 | `Tab` | Next field |
 | `Esc` | Close, keeping the message as a draft |
 
+In Neovim the message has the file type `gitcommit`. A language server that is set up for Git commit messages, such as `harper_ls`, checks it too.
+
 Outside Neovim, `C` and `Ctrl+O` use the editor in `$SVN_EDITOR`, `$VISUAL` or `$EDITOR`.
 
 The mouse works too: click a panel or a row, and scroll with the wheel.
