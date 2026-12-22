@@ -1,4 +1,5 @@
 mod app;
+mod export;
 mod input;
 mod jobs;
 mod keys;
@@ -68,6 +69,9 @@ fn restore_terminal_on_panic() {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if let Some(result) = export::run_if_called_by_svn() {
+        return Ok(result?);
+    }
     if let Err(e) = init_logger() {
         eprintln!("Warning: could not initialise logger: {e}");
     }

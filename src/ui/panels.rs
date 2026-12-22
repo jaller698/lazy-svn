@@ -185,6 +185,12 @@ pub fn revisions(f: &mut Frame, app: &mut App, area: Rect) {
                         )
                     };
 
+                    let label = if rev.outside.is_some() {
+                        format!("{label} [outside this folder]")
+                    } else {
+                        label
+                    };
+
                     if is_current {
                         ListItem::new(format!("{} [working copy]", label))
                             .style(Style::default().fg(Color::Cyan))
@@ -196,9 +202,10 @@ pub fn revisions(f: &mut Frame, app: &mut App, area: Rect) {
                     }
                 })
                 .collect(),
-            match app.newer_revisions() {
-                0 => " 3: Revisions ".to_string(),
-                newer => format!(" 3: Revisions ({newer} newer) "),
+            match (&app.log_from, app.newer_revisions()) {
+                (Some(from), _) => format!(" 3: Revisions from r{from} (Esc: newest) "),
+                (None, 0) => " 3: Revisions ".to_string(),
+                (None, newer) => format!(" 3: Revisions ({newer} newer) "),
             },
         )
     };
@@ -350,6 +357,13 @@ fn bottom_line(app: &App, width: usize) -> Line<'static> {
     if let Some(label) = app.jobs.busy_label() {
         let text = format!("{} {label}…  ", spinner());
         spans.push(Span::styled(text, Style::default().fg(Color::Cyan)));
+    }
+    if let Some(number) = &app.revision_prompt {
+        spans.push(Span::styled(
+            format!("Go to revision: {number}▏ Go: Enter | Cancel: Esc"),
+            Style::default().fg(Color::Yellow),
+        ));
+        return Line::from(spans);
     }
     if let Some(search) = app.active_search() {
         spans.push(Span::styled(

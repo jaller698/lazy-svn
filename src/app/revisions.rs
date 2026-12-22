@@ -2,10 +2,34 @@
 
 use super::{App, DiffSource, REVISION_LOAD_BATCH_SIZE};
 use crate::jobs::Slot;
-use crate::svn;
+use crate::svn::{self, Svn};
 use crate::types::{ActiveWindow, SvnRevision};
 use log::{debug, info, warn};
 use std::time::Instant;
+
+/// The log from `from`, or from the newest revision. A given revision always
+/// comes first, also if it was made elsewhere in the repository.
+fn fetch_log(svn: &Svn, from: Option<&str>, limit: usize) -> Result<Vec<SvnRevision>, String> {
+    let Some(from) = from else {
+        return svn.log("HEAD", limit).map(|out| svn::parse_log(&out));
+    };
+    let root = svn.root_url()?;
+    let wanted = svn::parse_log(&svn.log_anywhere(from, &root)?);
+    // This fails if the folder did not exist yet, which is fine here.
+    let here = svn.log(from, limit).map(|out| svn::parse_log(&out));
+    let mut revisions = here.unwrap_or_default();
+    for mut revision in wanted {
+        let is_here = revisions.first().map(|r| &r.revision) == Some(&revision.revision);
+        if !is_here {
+            revision.outside = Some(root.clone());
+            revisions.insert(0, revision);
+        }
+    }
+    if revisions.is_empty() {
+        return Err(format!("There is no revision {from}"));
+    }
+    Ok(revisions)
+}
 
 impl App {
     pub(super) fn set_working_copy_info(&mut self, info: &str) {
@@ -28,15 +52,15 @@ impl App {
     pub(super) fn load_log(&mut self, quiet: bool) {
         debug!("Fetching SVN log");
         let label = if quiet { "" } else { "Loading revisions" };
-        let limit = self.revision_log_limit;
+        let (from, limit) = (self.log_from.clone(), self.revision_log_limit);
         self.jobs.start(Slot::Log, label, &self.svn, move |svn| {
-            let result = svn.log(limit);
+            let result = fetch_log(svn, from.as_deref(), limit);
             Box::new(move |app| {
                 app.log_loaded_at = Instant::now();
                 match result {
-                    Ok(output) => {
+                    Ok(revisions) => {
                         let newest = app.newest_revision();
-                        app.show_log(svn::parse_log(&output));
+                        app.show_log(revisions);
                         if quiet && newest.is_some() && app.newest_revision() > newest {
                             app.announce_new_revisions(newest);
                         }
@@ -46,6 +70,62 @@ impl App {
                 }
             })
         });
+    }
+
+    /// Ask for the number of a revision to go to.
+    pub fn ask_for_revision(&mut self) {
+        self.revision_prompt = Some(String::new());
+    }
+
+    /// Go to the revision the user typed. If it is not in the list, load the
+    /// log again, starting at that revision.
+    pub fn go_to_typed_revision(&mut self) {
+        let typed = self.revision_prompt.take().unwrap_or_default();
+        // Without leading zeros, so that it matches the list.
+        let number = match typed.parse::<u64>() {
+            Ok(number) if number > 0 => number.to_string(),
+            _ if typed.is_empty() => return,
+            _ => {
+                self.show_error(format!("There is no revision {typed}"));
+                return;
+            }
+        };
+        let name = format!("r{number}");
+        if let Some(row) = self.revision_list.iter().position(|r| r.revision == name) {
+            self.select_row(row);
+            return;
+        }
+
+        let limit = self.revision_log_limit;
+        let label = format!("Looking for {name}");
+        self.jobs.start(Slot::Log, &label, &self.svn, move |svn| {
+            let result = fetch_log(svn, Some(&number), limit);
+            Box::new(move |app| match result {
+                Ok(revisions) => {
+                    if revisions.first().is_some_and(|r| r.outside.is_some()) {
+                        app.show_info(format!("{name} changed nothing in this folder"));
+                    }
+                    app.log_from = Some(number);
+                    app.revision_list_state.select(None);
+                    app.show_log(revisions);
+                }
+                Err(e) => {
+                    app.show_error(e);
+                    // This may have replaced the job that loads the first log.
+                    if app.revision_list.is_empty() {
+                        app.refresh_log();
+                    }
+                }
+            })
+        });
+    }
+
+    /// Start the log at the newest revision again.
+    pub fn show_newest_revisions(&mut self) {
+        if self.log_from.take().is_some() {
+            self.revision_list_state.select(None);
+            self.refresh_log();
+        }
     }
 
     fn show_log(&mut self, revisions: Vec<SvnRevision>) {
@@ -108,6 +188,16 @@ impl App {
         }
     }
 
+    /// Where to look up the changes in a revision: the current folder, or the
+    /// whole repository if the revision changed nothing in this folder.
+    pub(super) fn revision_url(&self, number: &str) -> Option<String> {
+        self.revision_list
+            .iter()
+            .find(|r| Self::revision_number(&r.revision) == number)
+            .and_then(|r| r.outside.clone())
+            .or_else(|| self.repository_url.clone())
+    }
+
     fn selected_revision(&self) -> Option<&SvnRevision> {
         self.revision_list.get(self.revision_list_state.selected()?)
     }
@@ -161,7 +251,7 @@ impl App {
             "Revision {}: {} | {} | {}",
             revision.revision, revision.author, revision.date, revision.message
         );
-        let url = self.repository_url.clone();
+        let url = self.revision_url(&number);
         let source = DiffSource::Revision(number.clone());
         self.load_diff(source, Some(heading), false, move |svn| {
             svn.diff_revision(&number, url.as_deref())
@@ -182,7 +272,7 @@ impl App {
         self.revision_files_of = None;
         self.revision_file_list_state.select(None);
 
-        let url = self.repository_url.clone();
+        let url = self.revision_url(&number);
         let label = "Loading files in revision";
         self.jobs
             .start(Slot::RevisionFiles, label, &self.svn, move |svn| {
@@ -331,6 +421,7 @@ mod tests {
             author: "author".into(),
             date: "2024-01-01".into(),
             message: "msg".into(),
+            outside: None,
         }
     }
 

@@ -1,6 +1,7 @@
 //! Tests that run the real `svn` against a throwaway repository.
 
 use super::App;
+use super::DiffSource;
 use crate::paths::Paths;
 use crate::svn::Svn;
 use crate::types::ActiveWindow;
@@ -496,4 +497,82 @@ fn test_moving_on_replaces_the_diff_that_is_loading() {
     let shown = app.current_diff_file().map(str::to_string);
     assert_eq!(shown.as_deref(), app.path_under_cursor());
     assert_no_error(&app);
+}
+
+fn go_to(app: &mut App, number: &str) {
+    app.focus(ActiveWindow::Revisions);
+    app.settle();
+    app.revision_prompt = Some(number.to_string());
+    app.go_to_typed_revision();
+    app.settle();
+}
+
+fn selected(app: &App) -> &str {
+    &app.revision_list[app.revision_list_state.selected().unwrap()].revision
+}
+
+#[test]
+fn test_go_to_a_revision_that_is_not_loaded() {
+    let sandbox = Sandbox::new();
+    for i in 0..4 {
+        sandbox.write("a.txt", &format!("version {i}\n"));
+        sandbox.svn(&["commit", "-m", "change"]);
+    }
+    let mut app = sandbox.open();
+    app.revision_log_limit = 2;
+    app.refresh_log();
+    app.settle();
+    assert_eq!(app.revision_list.len(), 2);
+
+    go_to(&mut app, "3");
+    assert_eq!(selected(&app), "r3");
+    assert_eq!(app.log_from.as_deref(), Some("3"));
+    assert_eq!(app.diff_source, DiffSource::Revision("3".into()));
+    let diff: Vec<String> = app.current_diff.iter().map(|l| l.to_string()).collect();
+    assert!(diff.contains(&"+version 0".to_string()), "{diff:?}");
+
+    // Esc goes back to the newest.
+    app.go_back();
+    app.settle();
+    assert_eq!(selected(&app), "r6");
+
+    // One that is in the list doesn't load anything.
+    go_to(&mut app, "05");
+    assert_eq!(selected(&app), "r5");
+    assert_eq!(app.log_from, None);
+}
+
+#[test]
+fn test_go_to_a_revision_that_does_not_exist() {
+    let sandbox = Sandbox::new();
+    let mut app = sandbox.open();
+    let before = selected(&app).to_string();
+    go_to(&mut app, "99");
+    assert!(error(&app).contains("99"));
+    assert_eq!(selected(&app), before);
+    go_to(&mut app, "0");
+    assert!(error(&app).contains("no revision 0"));
+}
+
+#[test]
+fn test_go_to_a_revision_outside_this_folder() {
+    let sandbox = Sandbox::new();
+    let trunk = sandbox.url("trunk");
+    let branch = sandbox.url("branches/other");
+    sandbox.svn(&["copy", "-m", "branch", &trunk, &branch]);
+    let other = sandbox.root.path().join("other");
+    let checkout = ["checkout", &branch, other.to_str().unwrap()];
+    run("svn", &checkout, sandbox.path(""));
+    fs::write(other.join("a.txt"), "on the branch\n").unwrap();
+    run("svn", &["commit", "-m", "elsewhere"], other);
+
+    let mut app = sandbox.open();
+    go_to(&mut app, "4");
+    assert_no_error(&app);
+    assert_eq!(selected(&app), "r4");
+    let diff: Vec<String> = app.current_diff.iter().map(|l| l.to_string()).collect();
+    assert!(diff.contains(&"+on the branch".to_string()), "{diff:?}");
+    app.focus(ActiveWindow::RevisionFiles);
+    app.settle();
+    assert!(app.revision_files[0].path.ends_with("branches/other/a.txt"));
 }

@@ -25,6 +25,7 @@ impl App {
         if self.is_typing_search() {
             self.accept_search();
         }
+        self.revision_prompt = None;
         if window == ActiveWindow::Diff && self.active_window != ActiveWindow::Diff {
             self.diff_opened_from = self.active_window.clone();
         }
@@ -70,6 +71,7 @@ impl App {
             // Set directly: the diff should stay as it is.
             ActiveWindow::Diff => self.active_window = self.diff_opened_from.clone(),
             ActiveWindow::RevisionFiles => self.focus(ActiveWindow::Revisions),
+            ActiveWindow::Revisions => self.show_newest_revisions(),
             _ => {}
         }
     }

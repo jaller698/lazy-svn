@@ -102,6 +102,10 @@ pub struct App {
     diff_bytes: Vec<u8>,
     pub revision_list: Vec<SvnRevision>,
     pub revision_log_limit: usize,
+    /// The revision the log starts at, if that is not the newest.
+    pub log_from: Option<String>,
+    /// The number being typed, while the user is asked for a revision.
+    pub revision_prompt: Option<String>,
     pub revision_list_state: ListState,
     /// Files changed in the currently selected revision (populated by
     /// `refresh_revision_files()`).
@@ -192,6 +196,8 @@ impl App {
             diff_bytes: Vec::new(),
             revision_list: Vec::new(),
             revision_log_limit: REVISION_LOAD_BATCH_SIZE,
+            log_from: None,
+            revision_prompt: None,
             revision_list_state: ListState::default(),
             revision_files: Vec::new(),
             revision_file_list_state: ListState::default(),
@@ -272,7 +278,12 @@ impl App {
         {
             self.load_status(true);
         }
-        if self.log_loaded_at.elapsed() >= LOG_INTERVAL && !self.jobs.is_running(Slot::Log) {
+        // Older revisions don't change, so there is nothing to reload then.
+        let shows_newest = self.log_from.is_none();
+        if shows_newest
+            && self.log_loaded_at.elapsed() >= LOG_INTERVAL
+            && !self.jobs.is_running(Slot::Log)
+        {
             self.load_log(true);
         }
     }

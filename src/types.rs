@@ -47,6 +47,9 @@ pub struct SvnRevision {
     pub author: String,
     pub date: String,
     pub message: String,
+    /// The repository root, for a revision that changed nothing in the folder
+    /// of this working copy. Its changes have to be looked up from there.
+    pub outside: Option<String>,
 }
 
 /// A file entry returned by `svn diff --summarize -c <rev>`.

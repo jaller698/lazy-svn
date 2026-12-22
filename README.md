@@ -88,9 +88,13 @@ The keys follow [lazygit](https://github.com/jesseduffield/lazygit) where it has
 | `Enter` | Revisions | Browse the files changed in the revision |
 | `Space` | Revisions | Update the working copy to the revision |
 | `L` | Revisions | Load 50 more revisions. This also happens at the end of the list |
+| `g` | Revisions | Go to a revision by its number. `Esc` returns to the newest |
+| `o` | Revisions | Open the whole revision in Neovim's diff mode |
 | `h` / `l`, `←` / `→` | Diff | Previous / next hunk |
 | `d` | Diff | Discard the highlighted hunk |
-| `o` | Diff | Open the diff in Neovim |
+| `o` | Diff, files in a revision | Open the diff in Neovim |
+
+A revision opens in its own tab, with a list of the changed files. There, `Tab` and `Shift+Tab` go to the next and previous file, `Enter` opens the file under the cursor in the list, and `q` closes the tab. Binary files are left out.
 
 The mouse works too: click a panel or a row, and scroll with the wheel.
 

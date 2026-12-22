@@ -135,6 +135,7 @@ impl App {
                     Ok(output) => {
                         // The log belongs to the old branch. Start again at the top.
                         app.revision_list_state.select(None);
+                        app.log_from = None;
                         app.revision_files_of = None;
                         if svn::has_conflicts(&output) {
                             app.show_error(format!(

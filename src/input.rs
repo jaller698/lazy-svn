@@ -46,6 +46,10 @@ fn panel(app: &mut App, key: KeyEvent) -> Flow {
         search_text(app, key);
         return Flow::Continue;
     }
+    if app.revision_prompt.is_some() {
+        revision_number(app, key);
+        return Flow::Continue;
+    }
     match action_for(&app.active_window, key) {
         Some(Action::Quit) => return quit(app),
         Some(action) => run(app, action),
@@ -112,10 +116,11 @@ fn run(app: &mut App, action: Action) {
         Action::BrowseRevision => app.focus(ActiveWindow::RevisionFiles),
         Action::UpdateToRevision => app.update_to_revision(),
         Action::LoadMoreRevisions => app.load_more_revisions(),
+        Action::GoToRevision => app.ask_for_revision(),
         Action::NextHunk => app.scroll_diff_next_hunk(),
         Action::PreviousHunk => app.scroll_diff_prev_hunk(),
         Action::RevertHunk => app.revert_current_hunk(),
-        Action::OpenInNeovim => app.open_current_diff_in_nvim(),
+        Action::OpenInNeovim => app.open_in_nvim(),
         // Handled in `panel`, because it has to end the main loop.
         Action::Quit => {}
     }
@@ -134,6 +139,24 @@ fn search_text(app: &mut App, key: KeyEvent) {
         KeyCode::Char('c') if is_shortcut(key) => app.cancel_search(),
         KeyCode::Char('u') if is_shortcut(key) => app.edit_search(String::clear),
         KeyCode::Char(c) if !is_shortcut(key) => app.edit_search(|text| text.push(c)),
+        _ => {}
+    }
+}
+
+/// While the user types the number of a revision.
+fn revision_number(app: &mut App, key: KeyEvent) {
+    let Some(number) = &mut app.revision_prompt else {
+        return;
+    };
+    match key.code {
+        KeyCode::Enter => app.go_to_typed_revision(),
+        KeyCode::Esc => app.revision_prompt = None,
+        KeyCode::Char('c') if is_shortcut(key) => app.revision_prompt = None,
+        KeyCode::Backspace => {
+            number.pop();
+        }
+        // Other characters are ignored, so typing "r12" works too.
+        KeyCode::Char(c) if c.is_ascii_digit() => number.push(c),
         _ => {}
     }
 }

@@ -81,6 +81,136 @@ function M.open_diff(left, right, title)
 	return 1
 end
 
+--- Put one version of a file in a diff window.
+---@param win integer
+---@param path string
+---@param label string
+local function show_version(win, path, label)
+	vim.api.nvim_win_call(win, function()
+		vim.cmd("diffoff")
+		vim.cmd("noswapfile edit " .. vim.fn.fnameescape(path))
+		vim.bo.readonly = true
+		vim.bo.modifiable = false
+		vim.bo.buflisted = false
+		vim.bo.bufhidden = "wipe"
+		vim.wo.winbar = label:gsub("%%", "%%%%")
+	end)
+end
+
+--- Open every file that changed in a revision in a new tab: a list of the
+--- files, and next to it both versions of one of them in diff mode.
+--- This is called from the Rust binary via `nvim --remote-expr`. `dir` holds the
+--- files, as described in `src/export.rs`. It is removed when the tab closes.
+---@param dir string
+---@param revision string
+---@return integer
+function M.open_revision(dir, revision)
+	vim.schedule(function()
+		local files = {}
+		local lines = {}
+		local width = 28
+		for _, line in ipairs(vim.fn.readfile(dir .. "/files")) do
+			local status, path = line:match("^(%a)\t(.*)$")
+			if path then
+				table.insert(files, { status = status, path = path })
+				table.insert(lines, status .. " " .. path)
+				width = math.max(width, vim.fn.strdisplaywidth(path) + 4)
+			end
+		end
+
+		vim.cmd("tabnew")
+		local tab = vim.api.nvim_get_current_tabpage()
+		vim.bo.bufhidden = "wipe"
+		local new_win = vim.api.nvim_get_current_win()
+		vim.cmd("leftabove vsplit")
+		local old_win = vim.api.nvim_get_current_win()
+		vim.cmd("leftabove vsplit")
+		local list_win = vim.api.nvim_get_current_win()
+		local list = vim.api.nvim_create_buf(false, true)
+		vim.api.nvim_win_set_buf(list_win, list)
+		vim.api.nvim_buf_set_lines(list, 0, -1, false, lines)
+		vim.bo[list].modifiable = false
+		vim.bo[list].bufhidden = "wipe"
+		vim.wo[list_win].number = false
+		vim.wo[list_win].relativenumber = false
+		vim.wo[list_win].wrap = false
+		vim.wo[list_win].cursorline = true
+		vim.wo[list_win].winfixwidth = true
+		vim.wo[list_win].winbar = "r" .. revision .. "  Tab: next  q: close"
+		vim.api.nvim_win_set_width(list_win, math.min(width, 45))
+		vim.cmd("wincmd =")
+
+		local before = "r" .. (tonumber(revision) - 1)
+		local current = 0
+		local show
+
+		local function map_keys(buf)
+			local function map(key, action, description)
+				vim.keymap.set("n", key, action, { buffer = buf, nowait = true, desc = "lazySVN: " .. description })
+			end
+			map("<Tab>", function()
+				show(current % #files + 1)
+			end, "next file")
+			map("<S-Tab>", function()
+				show((current - 2) % #files + 1)
+			end, "previous file")
+			map("q", function()
+				vim.cmd("tabclose")
+			end, "close")
+		end
+
+		show = function(index)
+			local windows_open = vim.api.nvim_win_is_valid(old_win) and vim.api.nvim_win_is_valid(new_win)
+			if not files[index] or not windows_open then
+				return
+			end
+			current = index
+			local file = files[index]
+			local old_label = file.status == "A" and "did not exist" or before
+			local new_label = file.status == "D" and "deleted" or ("r" .. revision)
+			show_version(old_win, dir .. "/old/" .. file.path, file.path .. " (" .. old_label .. ")")
+			show_version(new_win, dir .. "/new/" .. file.path, file.path .. " (" .. new_label .. ")")
+			for _, win in ipairs({ old_win, new_win }) do
+				map_keys(vim.api.nvim_win_get_buf(win))
+				vim.api.nvim_win_call(win, function()
+					vim.cmd("diffthis")
+				end)
+			end
+			if vim.api.nvim_win_is_valid(list_win) then
+				vim.api.nvim_win_set_cursor(list_win, { index, 0 })
+			end
+			-- Start at the first change.
+			vim.api.nvim_win_call(new_win, function()
+				vim.cmd("normal! gg")
+				vim.cmd("diffupdate")
+				if vim.fn.diff_hlID(1, 1) == 0 and vim.fn.diff_filler(1) == 0 then
+					pcall(vim.cmd, "normal! ]c")
+				end
+			end)
+		end
+
+		map_keys(list)
+		vim.keymap.set("n", "<CR>", function()
+			show(vim.api.nvim_win_get_cursor(list_win)[1])
+		end, { buffer = list, desc = "lazySVN: show this file" })
+
+		vim.api.nvim_create_autocmd({ "TabClosed", "VimLeavePre" }, {
+			callback = function(event)
+				if event.event == "TabClosed" and vim.api.nvim_tabpage_is_valid(tab) then
+					return false
+				end
+				vim.fn.delete(dir, "rf")
+				return true
+			end,
+		})
+
+		show(1)
+		vim.api.nvim_set_current_win(#files > 1 and list_win or new_win)
+	end)
+
+	return 1
+end
+
 --- Setup the plugin.
 --- Creates the `:LazySVN` user command.
 ---@param opts? table

@@ -2,11 +2,12 @@
 //!
 //! Nothing here touches `App`.
 
+use crate::export;
 use crate::types::{SvnFile, SvnRevision, SvnRevisionFile};
 use log::{debug, error};
 use std::ffi::OsStr;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -179,12 +180,21 @@ impl Svn {
     }
 
     fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Vec<u8>, String> {
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env<S: AsRef<OsStr>>(
+        &self,
+        args: &[S],
+        env: &[(&str, &OsStr)],
+    ) -> Result<Vec<u8>, String> {
         let name = args
             .first()
             .map(|a| a.as_ref().to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut command = Command::new("svn");
         command.args(args).current_dir(&self.dir);
+        command.envs(env.iter().copied());
         let result = match self.cancel.run(&mut command) {
             Ok(None) => return Err("Cancelled".to_string()),
             Ok(Some(output)) if output.status.success() => Ok(output.stdout),
@@ -241,10 +251,34 @@ impl Svn {
         self.on_paths(&["info"], &[root.trim()])
     }
 
-    /// The newest `limit` revisions. Starts at HEAD so that revisions on the
-    /// server that are newer than the working copy are included.
-    pub fn log(&self, limit: usize) -> SvnResult {
-        self.text(&["log", "-r", "HEAD:1", "--limit", &limit.to_string()])
+    /// At most `limit` revisions of the current folder, newest first, starting
+    /// at `from`. That can be `HEAD`, which includes revisions on the server
+    /// that are newer than the working copy.
+    pub fn log(&self, from: &str, limit: usize) -> SvnResult {
+        let range = format!("{from}:1");
+        self.text(&["log", "-r", &range, "--limit", &limit.to_string()])
+    }
+
+    /// One revision, wherever in the repository it was made.
+    pub fn log_anywhere(&self, revision: &str, root_url: &str) -> SvnResult {
+        self.on_paths(&["log", "-r", revision], &[root_url])
+    }
+
+    pub fn root_url(&self) -> SvnResult {
+        self.text(&["info", "--show-item", "repos-root-url"])
+            .map(|url| url.trim().to_string())
+    }
+
+    /// Write both versions of every file that `revision` changed below `target`
+    /// into `dir`. SVN hands them over by running this program once per file;
+    /// see the `export` module for that side and for the layout of `dir`.
+    pub fn export_revision(&self, revision: &str, target: &str, dir: &Path) -> Result<(), String> {
+        let program = std::env::current_exe()
+            .map_err(|e| format!("Could not find the lazySVN program: {e}"))?;
+        let program = program.to_string_lossy();
+        let args = ["diff", "-c", revision, "--diff-cmd", &program, &peg(target)];
+        self.run_with_env(&args, &[(export::DIR_VARIABLE, dir.as_os_str())])
+            .map(|_| ())
     }
 
     pub fn list(&self, url: &str) -> SvnResult {
@@ -399,6 +433,7 @@ pub fn parse_log(output: &str) -> Vec<SvnRevision> {
                 author: parts[1].to_string(),
                 date: parts[2].to_string(),
                 message: lines.collect::<Vec<_>>().join(" ").trim().to_string(),
+                outside: None,
             })
         })
         .collect()

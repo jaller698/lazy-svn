@@ -48,6 +48,7 @@ pub enum Action {
     BrowseRevision,
     UpdateToRevision,
     LoadMoreRevisions,
+    GoToRevision,
     // Files in a revision
     ViewDiff,
     // Diff
@@ -306,14 +307,34 @@ const REVISIONS: &[Binding] = &[
         "Load more",
         "Load 50 more revisions",
     ),
+    bind(
+        &[key('g')],
+        Action::GoToRevision,
+        "Go to number",
+        "Go to a revision by its number",
+    ),
+    bind(
+        &[key('o')],
+        Action::OpenInNeovim,
+        "Open in Neovim",
+        "Open all changes in the revision in Neovim",
+    ),
 ];
 
-const REVISION_FILES: &[Binding] = &[bind(
-    &[code(KeyCode::Enter)],
-    Action::ViewDiff,
-    "Go to diff",
-    "Go to the diff of the file",
-)];
+const REVISION_FILES: &[Binding] = &[
+    bind(
+        &[code(KeyCode::Enter)],
+        Action::ViewDiff,
+        "Go to diff",
+        "Go to the diff of the file",
+    ),
+    bind(
+        &[key('o')],
+        Action::OpenInNeovim,
+        "Open in Neovim",
+        "Open the diff of the file in Neovim",
+    ),
+];
 
 const DIFF: &[Binding] = &[
     bind(
